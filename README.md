@@ -1,11 +1,15 @@
 # Gauntlet: Dark Legacy Awakened
 
+![Gauntlet: Dark Legacy Awakened, a fan-made PC port](docs/images/01-title.jpg)
+
 **A fan-made PC port.** Gauntlet: Dark Legacy for the GameCube as a real Windows, Linux and Mac program, not an emulator, with
 modern controls and co-op for up to 8 players, on one PC or online.
 
 **You need your own disc** (GameCube, USA, Revision 1). No game files are included.
 
 **[Download the latest version](https://github.com/Leonhart11/Gauntlet-Dark-Legacy-Awakened/releases)**
+
+![Eight heroes fighting together in widescreen](docs/images/02-eight-players.jpg)
 
 ## Features
 
@@ -16,6 +20,12 @@ modern controls and co-op for up to 8 players, on one PC or online.
 - Four new hero colors, and an item bar or grid
 - Friend's Room: play on a TV in a friend's room, with everybody's hands on their controllers (an optional download)
 - A launcher that sets up the game from your disc, backs up your heroes and installs updates when you ask
+
+![The same moment in 4:3 at 640 x 480 and in widescreen at 2560 x 1440](docs/images/03-4x3-and-widescreen.jpg)
+
+![The Sorceress in all eight hero colors](docs/images/05-hero-colors.jpg)
+
+![The online waiting room, with two players on each of two PCs](docs/images/08-online-waiting-room.jpg)
 
 ## Installing
 
@@ -62,6 +72,10 @@ The game is complete without these. Both are on the Internet Archive.
 - **[Arcade and Friend's Room](https://archive.org/details/gauntlet-dl-arcade-add-on-3)** (114 MB): play on a cabinet in an arcade, or
   on a TV in a friend's room. Choose **Download** in the game under **Graphics > Scene**, or press it under
   **Scenes** on the launcher's **HQ Extras** page, then pick the scene in the game. Only tried on Windows so far.
+
+![The hero select screen with the original art and with the HQ Interface](docs/images/09-hq-interface.jpg)
+
+![Friend's Room: the game on a TV, with eight pairs of hands on their controllers](docs/images/11-friends-room.jpg)
 
 ## Online play and privacy
 
