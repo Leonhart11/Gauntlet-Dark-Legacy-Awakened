@@ -37,6 +37,26 @@
 #include "code/mb/vsprintf.h"
 #include "game/libc.h"
 
+/* stuck_count counts GameCube frames */
+#ifdef PLATFORM_PC
+#define STUCK_COUNT(e) (e)->stuck_count += pc_steps30
+#else
+#define STUCK_COUNT(e) (e)->stuck_count++
+#endif
+#ifdef PLATFORM_PC
+/* Coop Scaling: every use of the level's enemy health and damage here also takes the party's size (1.0 when it is off) */
+#include "../../../port/host/coop.h"
+#include "../../../port/host/party.h"
+#include "../../../port/host/net_game.h"
+#include "../../../port/host/trials.h"
+#include "../../../port/host/trialmods.h"
+#include "../../../port/host/rewards.h"
+static f32 pc_made_health[ENEMY_SLOTS];   /* ... for each enemy as it was when it appeared: heroes join and leave */
+static f32 pc_health_now = 1.0f;          /* that of the enemy in hand */
+#define ene_health ene_health * pc_health_now
+#define ene_damage ene_damage * coop_enemy_damage()
+#endif
+
 
 /* The type tables at .data 0x8011AF48..0x8011BFF8, separate globals in this
  * order. The Xbox PDB has enemy_table and offset_step5 (ENEMY.OBJ data) and an
@@ -401,6 +421,9 @@ void enemy_death_fx(Enemy* enemy);                     /* garm2 death-direction 
 
 /* Xbox ENEMY.OBJ data names; .sbss, used only in this file. */
 static s32 death_touch;
+#ifdef PLATFORM_PC
+static s32 pc_death_judged = 1; /* the last frame ended a 30 Hz step, so a new count of touches starts */
+#endif
 static s32 num_etypes;
 static f32 faceang;      /* current retreat/turn base angle */
 
@@ -408,10 +431,10 @@ static f32 faceang;      /* current retreat/turn base angle */
  * addresses in definition order; the globals above them are placed by
  * enemy_bss_order below. mbdesc, enemy_type, right_path and enemy_wall_collp
  * and FWRDVAL are Xbox ENEMY.OBJ statics, the globals PS2 enemy.c names. */
-Enemy enemies[25];            /* 0x80251C18 */
+Enemy enemies[ENEMY_SLOTS];            /* 0x80251C18 */
 s32 enedirdest[256];          /* 0x80251818 */
 s32 enedir[256];              /* 0x80251418 */
-u32 enemy_anim[45];          /* 0x80251364 per-type atreelist (anim.ps2) */
+uptr enemy_anim[45];          /* 0x80251364 per-type atreelist (anim.ps2) */
 s32 enemy_model[45];          /* 0x802512B0 per-type model slot (AllocModel; <0 not loaded) */
 s32 enemy_loaded[45];          /* 0x802511FC per-type model variant (LoadEnemy; AllocEnemy stores it negated until FinishEnemyLoad) */
 s32 enemy_genfx[45];          /* 0x80251148 generate_enemy starts StartGenFX if set; no writer found */
@@ -419,7 +442,12 @@ s32 enemy_genfx[45];          /* 0x80251148 generate_enemy starts StartGenFX if 
  * passes it to FloorCollide and reads mtx[3][1] at +0x34. */
 worldcol enemy_floor_col; /* 0x80251100 */
 static char mbdesc[32];              /* 0x80250E00 description scratch */
-static s32 enemy_type[8];            /* 0x80250E20 loaded type indices */
+#ifdef PLATFORM_PC
+#define ETYPES 9                     /* a level's eight, and Death for the random portal (trials.c) */
+#else
+#define ETYPES 8
+#endif
+static s32 enemy_type[ETYPES];       /* 0x80250E20 loaded type indices */
 static f32 FWRDVAL[45];          /* 0x80250E40 per-type speed */
 static s32 right_path[128]; /* 0x80250EF4 */
 static f32 enemy_wall_collp[3];       /* 0x802510F4 world-probe contact */
@@ -1349,6 +1377,11 @@ static inline void enemy_dies(Enemy* e_ptr, s32 player)
 {
     s32 index = e_ptr - enemies;
 
+#ifdef PLATFORM_PC
+    if (e_ptr->state != DYING) {
+        trials_killed(index);
+    }
+#endif
     e_ptr->health = 0.0f;
     e_ptr->state = DYING;
     e_ptr->area = (s16)player;
@@ -1360,11 +1393,25 @@ static inline void enemy_dies(Enemy* e_ptr, s32 player)
     uncouple_enemy(index);
 }
 
+#ifdef PLATFORM_PC
+void achieve_exhausted(int num, const f32 *at, int black);   /* port/host/achieve.c */
+#endif
 void do_enemy_attack(s32 i)
 {
     Enemy* enemy = &enemies[i];
     s32 damaged;
 
+#ifdef PLATFORM_PC
+    {
+        s32 done = trials_death_attack(enemy);   /* one of the random portal's */
+        if (done != 0) {
+            if (done > 0) {
+                death_touch = 1;
+            }
+            return;
+        }
+    }
+#endif
     if (enemy->type == E_DEATH) {
         if (enemy->stun_timer <= 0 &&
             (players[enemy->coll_pnum].shield_flags & 0x80000) == 0) {
@@ -1401,6 +1448,10 @@ void do_enemy_attack(s32 i)
                     } else {
                         enemy->flag2 = 1;
                         AudioDeathLaugh(&enemy->objgrp.worldmat[3][0]);
+#ifdef PLATFORM_PC
+                        net_enemy_fell(enemy, NET_FELL_LAUGHS, 0);
+                        achieve_exhausted(enemy->coll_pnum, enemy->objgrp.worldmat[3], enemy->org_lvl == 2);
+#endif
                         enemy_dies(enemy, enemy->coll_pnum);
                     }
                 }
@@ -1412,8 +1463,14 @@ void do_enemy_attack(s32 i)
         }
         It = enemy->coll_pnum;
         players[It].is_it = 1;
+#ifdef PLATFORM_PC
+        if (!trials_need_death())   /* the tag of a random level goes without the narrator */
+#endif
         NewHelp(0x32, players[It].index,
                 &players[It].col_pos[0]);
+#ifdef PLATFORM_PC
+        AudioItSwap(&players[It].col_pos[0]);   /* as when a hero passes it on */
+#endif
 
         enemy_dies(enemy, It);
     } else if (enemy->algorithm != 31) {
@@ -1497,6 +1554,11 @@ int EnemyCollideEnemy(int idx, f32* ppos, f32* npos, f32* colp, f32 erad, f32 eh
         if (node == idx) {
             continue;
         }
+#ifdef PLATFORM_PC
+        if (trials_death(other) || trials_death(&enemies[idx])) {
+            continue;   /* the random portal's Deaths go through a crowd: it would keep them from the hero */
+        }
+#endif
         st = other->state;
         if (st == 0 || st == 8) {
             continue;
@@ -1599,7 +1661,7 @@ static inline int get_actual_closest_player(Enemy* e_ptr)
     f32 close_dist = 100000.0f;
     f32 d;
 
-    for (i = 0, p = players; i < 4; i++, p++) {
+    for (i = 0, p = players; i < MAX_PLAYERS; i++, p++) {
         if (p->state == 1) {
             d = calc_enemy_to_player_distance(e_ptr, p);
             if (d < close_dist) {
@@ -1690,7 +1752,7 @@ static inline void move_logic11(Enemy* e, int i)
     f32 mat1[4][4];
 
     e->daction = 0;
-    e->ang = 0.005555555555555556 * (3.141592654 * (f32)(u32)vb_elapsed) + e->ang;
+    e->ang = 0.005555555555555556 * (3.141592654 * VB_SMOOTH((f32)(u32)vb_elapsed)) + e->ang;
     e->ang = enemy_normalized_heading(e->ang);
     e->pyr[1] = turn_enemy_ang(e, e->ang);
     CreateYPRMatrix(&mat1[0][0], &e->pyr[0]);
@@ -2420,7 +2482,7 @@ void move_logic07(int i)
              && fabsf_(ang - e->angbak) <= 0.034906585044444445)
             || move_blocked(dest, i) == 0) {
             halt = 1;
-            e->stuck_count++;
+            STUCK_COUNT(e);
         } else {
             e->stuck_count = 0;
         }
@@ -2568,7 +2630,7 @@ void move_logic08(int i)
              && fabsf_(ang - e->angbak) <= 0.034906585044444445)
             || move_blocked(dest, i) == 0) {
             halt = 1;
-            e->stuck_count++;
+            STUCK_COUNT(e);
         } else {
             e->stuck_count = 0;
         }
@@ -2746,7 +2808,7 @@ void move_logic10(int i)
                      && fabsf_(ang - e->angbak) <= 0.034906585044444445)
                     || move_blocked(dest, i) == 0) {
                     halt = 1;
-                    e->stuck_count++;
+                    STUCK_COUNT(e);
                 } else {
                     e->stuck_count = 0;
                 }
@@ -2863,7 +2925,7 @@ void move_logic10(int i)
                      && fabsf_(ang - e->angbak) <= 0.034906585044444445)
                     || move_blocked(dest, i) == 0) {
                     halt = 1;
-                    e->stuck_count++;
+                    STUCK_COUNT(e);
                 } else {
                     e->stuck_count = 0;
                 }
@@ -2971,7 +3033,7 @@ void move_logic10(int i)
                      && fabsf_(ang - e->angbak) <= 0.034906585044444445)
                     || move_blocked(dest, i) == 0) {
                     halt = 1;
-                    e->stuck_count++;
+                    STUCK_COUNT(e);
                 } else {
                     e->stuck_count = 0;
                 }
@@ -3638,7 +3700,7 @@ void move_logic20(s32 i)
                  d2 <= 0.034906585044444445))
             || move_blocked(dest, i) == 0) {
             found = 1;
-            e->stuck_count++;
+            STUCK_COUNT(e);
         } else {
             e->stuck_count = 0;
         }
@@ -4275,7 +4337,7 @@ f32 turn_enemy_ang(Enemy* e_ptr, f32 desty)
         nd = d;
     }
     d32 = (f32)nd;
-    maxdy = rate * (f32)(u32)vb_elapsed;
+    maxdy = rate * VB_SMOOTH((f32)(u32)vb_elapsed);
     if (d32 >= 0.0f) {
         if (d32 <= maxdy) {
             hit = 1;
@@ -4333,6 +4395,9 @@ void set_enemy_trans(Enemy* e_ptr, f32 spdmul, f32 dir)
                 e_ptr->prev_dir = dir;
             }
             typeSpeed = FWRDVAL[e_ptr->type];
+#ifdef PLATFORM_PC
+            typeSpeed = trials_enemy_pace(e_ptr, typeSpeed);
+#endif
             dx = spdmul * (e_ptr->xspd * typeSpeed);
             dz = spdmul * (e_ptr->zspd * typeSpeed);
             e_ptr->trans[0] += dx;
@@ -4519,7 +4584,7 @@ void do_enemies(void)
     {
         Player* pl = players;
 
-        for (i = 0; i < 4; i++, pl++) {
+        for (i = 0; i < MAX_PLAYERS; i++, pl++) {
             if (pl->state == 1) {
                 pl->num_approaching = 0;
                 pl->dist_offset = 0.0f;
@@ -4527,10 +4592,16 @@ void do_enemies(void)
         }
     }
 
+#ifdef PLATFORM_PC
+    if (pc_death_judged)
+#endif
     death_touch = 0;
     {
-        f32 rate = level_data->ene_speed * (f32)vb_elapsed;
+        f32 rate = level_data->ene_speed * (f32)VB_SMOOTH(vb_elapsed);
 
+#ifdef PLATFORM_PC
+        rate *= trials_enemy_speed();
+#endif
         for (i = 0; i < 45; i++) {
             FWRDVAL[i] =
                 rate * enemy_speed[i];
@@ -4555,6 +4626,18 @@ void do_enemies(void)
             rad += 15.0;
             visibleEnemy->visactive =
                 (s16)MBWorldSphereVisible(visibleEnemy->objgrp.attn_pos, rad);
+#ifdef PLATFORM_PC
+            /* Party Cameras: enemies around a hero away from the main view are awake too */
+            if (visibleEnemy->visactive == 0 && net_near(visibleEnemy->objgrp.attn_pos, rad - 15.0f)) {
+                visibleEnemy->visactive = 1;
+            }
+            if (visibleEnemy->visactive == 0 && party_near(visibleEnemy->objgrp.attn_pos, rad)) {
+                visibleEnemy->visactive = 1;
+            }
+            if (visibleEnemy->visible == 0 && party_near(visibleEnemy->objgrp.attn_pos, rad - 15.0f)) {
+                visibleEnemy->visible = 1;
+            }
+#endif
             if (visibleEnemy->visible != 0) {
                 NumVisibleEnemies++;
             }
@@ -4576,6 +4659,11 @@ void do_enemies(void)
                 e->daction = 0;
             }
 
+#ifdef PLATFORM_PC
+            if (net_mirror_enemy(i)) {
+                continue;   /* online: it did what the host's enemy does */
+            }
+#endif
             switch (e->state) {
             case 1:
             case 7:
@@ -4695,9 +4783,18 @@ void do_enemies(void)
             if (e->operation_count >= e->operation_speed) {
                 e->operation_count -= e->operation_speed;
             }
+#ifdef PLATFORM_PC
+            {   /* being pushed back wears off by time, so it goes as far at every frame rate */
+                f32 keep = 1.0f - 0.2f * (vb_elapsed_f < 2.0f ? vb_elapsed_f * 0.5f : 1.0f);
+                e->pushed[0] *= keep;
+                e->pushed[1] *= keep;
+                e->pushed[2] *= keep;
+            }
+#else
             e->pushed[0] = (f32)(0.8 * e->pushed[0]);
             e->pushed[1] = (f32)(0.8 * e->pushed[1]);
             e->pushed[2] = (f32)(0.8 * e->pushed[2]);
+#endif
             if (fabsf_(e->pushed[0]) < 0.01) {
                 e->pushed[0] = 0.0f;
             }
@@ -4746,7 +4843,14 @@ void do_enemies(void)
         }
     }
 
+#ifdef PLATFORM_PC
+    trials_enemies();   /* the random portal's Deaths and the enemy that grows */
+    /* Death hits every 3 ticks: judged on every frame, faster frame rates cut his sound to a stutter */
+    pc_death_judged = pc_steps30;
+    if (pc_steps30 && death_touch == 0) {
+#else
     if (death_touch == 0) {
+#endif
         kill_death_sound();
     }
     if ((AuxLevels & 0x10) != 0 &&
@@ -4786,6 +4890,9 @@ s32 enemy_ai_control(s32 i)
         AddEnemyHitCol(e->objgrp.attn_pos, &e->objgrp.worldmat[0][0],
                     0, 1, e->type,
                     e->hht);
+#ifdef PLATFORM_PC
+        net_enemy_fell(e, NET_FELL_GONE, 0);
+#endif
         kill_enemy(i);
         return -1;
     }
@@ -5019,6 +5126,9 @@ void enemy_attack_control(Enemy* e_ptr)
                 }
             }
 
+#ifdef PLATFORM_PC
+            damage *= tm_enemy_hurts(e_ptr - enemies);
+#endif
             if (player->health_vamp_flag != 0) {
                 healedPosition[0] = e_ptr->objgrp.coll_pos[0];
                 healedPosition[1] = e_ptr->objgrp.coll_pos[1];
@@ -5084,6 +5194,11 @@ void enemy_attack_control(Enemy* e_ptr)
                 damage_player(e_ptr->attack_index, damage, damageMode,
                               playerFlags, 0);
             }
+#ifdef PLATFORM_PC
+            if (damage > 0.0f) {
+                trials_bite(e_ptr - enemies, e_ptr->attack_index);
+            }
+#endif
             did_action = 1;
             e_ptr->attack_count++;
             e_ptr->attack_flag &= ~0xF;
@@ -5250,6 +5365,19 @@ s32 damage_enemy(Enemy* e, f32 amount, s32 player_index, s32 damage_type,
     u8 unused1[4];
     f32 mat1[16];
 
+#ifdef PLATFORM_PC
+    {   /* online: a hit counts on the PC of the hero who made it, and the host hears of it */
+        s32 done = net_damage_enemy(e, amount, player_index, damage_type, effect_position, hit_direction, play_effects);
+        if (done != -2) {
+            if (done == 0 && play_effects != 0 && amount > 0.0f && (damage_type & 0x1000000) == 0 &&
+                e->type != E_IT && e->type != E_DEATH && e->type != BossType && net_shows_hit(player_index)) {
+                f32 *hitpos = effect_position != NULL && e->hht >= 4.0f ? effect_position : e->objgrp.attn_pos;
+                AddEnemyHitCol(hitpos, &e->objgrp.worldmat[0][0], damage_type, 0, e->type, e->hht);
+            }
+            return done;
+        }
+    }
+#endif
     if (e->state == DECORATION) {
         return -1;
     }
@@ -5259,6 +5387,14 @@ s32 damage_enemy(Enemy* e, f32 amount, s32 player_index, s32 damage_type,
     if (e->type == E_IT) {
         return -1;
     }
+#ifdef PLATFORM_PC
+    if (trials_death(e)) {
+        return 0;   /* nothing hurts it */
+    }
+    if (player_index >= 0) {
+        amount *= trials_hero_damage() * tm_enemy_takes(e - enemies);
+    }
+#endif
 
     if (player_index >= 0) {
         player = &players[player_index];
@@ -5317,6 +5453,9 @@ s32 damage_enemy(Enemy* e, f32 amount, s32 player_index, s32 damage_type,
             if (play_effects != 0) {
                 AudioDeathDies(&e->objgrp.worldmat[3][0]);
             }
+#ifdef PLATFORM_PC
+            net_enemy_fell(e, NET_FELL_SHOWN | (play_effects != 0 ? NET_FELL_HEARD : 0), damage_type);
+#endif
             enemy_dies(e, player_index);
             if (player != NULL) {
                 player->save.stats[player->character].enemies_killed++;
@@ -5398,9 +5537,17 @@ s32 damage_enemy(Enemy* e, f32 amount, s32 player_index, s32 damage_type,
         } else {
             applied = amount;
         }
+#ifdef PLATFORM_PC
+        if (player_index >= 0) {
+            rewards_steal(player_index, applied < e->health ? (f32)applied : e->health);
+        }
+#endif
         e->health = (f32)((f64)e->health - applied);
     }
 
+#ifdef PLATFORM_PC
+    pc_health_now = pc_made_health[e - enemies];
+#endif
     e->atts.fight = get_enemy_fight(e->type, e->health);
 
     if (e->algorithm == 12 && e->mode1 < 2 && e->generator != NULL) {
@@ -5424,6 +5571,9 @@ s32 damage_enemy(Enemy* e, f32 amount, s32 player_index, s32 damage_type,
             }
             AudioEnemyDies(e, play_effects);
         }
+#ifdef PLATFORM_PC
+        net_enemy_fell(e, (player_index >= -1 ? NET_FELL_SHOWN : 0) | (play_effects != 0 ? NET_FELL_HEARD : 0), damage_type);
+#endif
         enemy_dies(e, player_index);
         if (player != NULL) {
             player->save.stats[player->character].enemies_killed++;
@@ -5472,6 +5622,54 @@ s32 damage_enemy(Enemy* e, f32 amount, s32 player_index, s32 damage_type,
     return 0;
 }
 
+#ifdef PLATFORM_PC
+/* online, a guest: this enemy fell on the host's PC, and does here what it did there (how: NET_FELL_*, net_game.h) */
+void pc_enemy_falls(Enemy* e, int how, int ai, int damage_type)
+{
+    if (how & NET_FELL_GONE) {
+        AddEnemyHitCol(e->objgrp.attn_pos, &e->objgrp.worldmat[0][0], 0, 1, e->type, e->hht);
+        kill_enemy(e - enemies);
+        return;
+    }
+    if (e->type == E_IT) {
+        kill_enemy(e - enemies);
+        return;
+    }
+    e->state = ACTIVE;   /* one that only stood there can't be hurt */
+    if (e->type == E_DEATH) {   /* a blow takes 1 of its health at most: it would stay */
+        if (how & NET_FELL_LAUGHS) {
+            achieve_exhausted(-1, e->objgrp.worldmat[3], e->org_lvl == 2);   /* whom it drained: right beside it */
+            AudioDeathLaugh(&e->objgrp.worldmat[3][0]);
+        } else if (how & NET_FELL_HEARD) {
+            AudioDeathDies(&e->objgrp.worldmat[3][0]);
+        }
+        enemy_dies(e, -1);
+        return;
+    }
+    if (ai == 18) {
+        e->algorithm = 18;   /* its barrel goes off (enemy_dies) */
+    } else if (e->algorithm == 18) {
+        e->algorithm = 0;
+    }
+    e->health = 0.0f;   /* also when it is proof against this kind of damage */
+    damage_enemy(e, 99999.0f, how & NET_FELL_SHOWN ? -1 : -2, damage_type, NULL, NULL, how & NET_FELL_HEARD ? 1 : 0);
+}
+
+/* ... and Death takes a hero's life there: the light and the sound of it (do_enemy_attack) */
+void pc_death_drains(Enemy* e, int on)
+{
+    if (on) {
+        if (e->specialfx < 0) {
+            e->specialfx = StartDeathFX(e->objgrp.node, e->org_lvl, 0);
+        }
+        do_death_sound(&e->objgrp.worldmat[3][0], -1);
+        death_touch = 1;
+    } else if (e->specialfx >= 0) {
+        e->specialfx = DeleteEffect(e->specialfx, 0);
+    }
+}
+#endif
+
 /* Drop the carried item (gotitem, with bag FX), or for a gargoyle place a
  * "GARG<LevelEnemyDesc>" item; garm2 death FX; then clear health and state,
  * del_target, remove the shadow, delete the special FX (and garm2's parented
@@ -5487,6 +5685,9 @@ void kill_enemy(s32 num)
     if (trig_cam_active != 0) {
         return;
     }
+#ifdef PLATFORM_PC
+    trials_slot_gone(num);
+#endif
     if (e->gotitem != 0) {
         item = e->gotitem;
         e->gotitem = 0;
@@ -5515,7 +5716,11 @@ void kill_enemy(s32 num)
             item->objgrp.worldmat[3][0] = e->objgrp.worldmat[3][0];
             item->objgrp.worldmat[3][1] = e->objgrp.worldmat[3][1];
             item->objgrp.worldmat[3][2] = e->objgrp.worldmat[3][2];
+#ifdef PLATFORM_PC
+            pc_place_dropped(item);
+#else
             PlaceItem(item);
+#endif
         }
     }
     if (e->type == 27) {
@@ -5555,12 +5760,12 @@ void enemy_death_fx(Enemy* enemy)
     if (enemy->closest >= 0) {
         player = &players[enemy->closest];
     } else {
-        for (i = 0; i < 4; i++) {
+        for (i = 0; i < MAX_PLAYERS; i++) {
             if (players[i].state == 1) {
                 break;
             }
         }
-        if (i < 4) {
+        if (i < MAX_PLAYERS) {
             player = &players[i];
         }
     }
@@ -5660,6 +5865,11 @@ s32 generate_enemy(f32* pos, s32 type, s32 level, f32* dir, s32 ai,
     f32 out[3];
     f32 v[3];
 
+#ifdef PLATFORM_PC
+    if (net_follows()) {
+        return -1;   /* online the host's enemies come over the network */
+    }
+#endif
     if (game_mode == MA_HSTABLE) {
         return -1;
     }
@@ -5701,6 +5911,9 @@ s32 generate_enemy(f32* pos, s32 type, s32 level, f32* dir, s32 ai,
         return -2;
     }
     init_enemy(slot, pos, type, level, ai);
+#ifdef PLATFORM_PC
+    trials_slot_new(slot);
+#endif
     e = &enemies[slot];
     e->generator = genitem;
     if (genitem == 0 || type == 30) {
@@ -6021,6 +6234,9 @@ s32 find_enemy_slot(s32 type, s32 must) {
     index = 0;
     best_index = 0;
     count = NumEnemies;
+#ifdef PLATFORM_PC
+    count = party_enemy_slots(count);
+#endif
     max_dist = 0.0f;
 
     enemy = enemies;
@@ -6031,6 +6247,11 @@ s32 find_enemy_slot(s32 type, s32 must) {
         if (enemy_state == INACTIVE) {
             return index;
         }
+#ifdef PLATFORM_PC
+        if (trials_keep(enemy)) {
+            continue;
+        }
+#endif
         if (enemy->type != E_IT) {
             distance = enemy->actual_dist;
             visible = enemy->visactive;
@@ -6078,6 +6299,10 @@ void init_enemy(s32 idx, f32* pos, s32 type, s32 level, s32 ai)
     Enemy* e = &enemies[idx];
     f32 health;
 
+#ifdef PLATFORM_PC
+    net_enemy_made(idx, level);
+    pc_health_now = pc_made_health[idx] = coop_enemy_health() * trials_enemy_health(idx, type);
+#endif
     e->type = type;
     e->attn_offset[0] = 0.0f;
     e->attn_offset[1] = ene_attn[type];
@@ -6133,6 +6358,9 @@ void init_enemy(s32 idx, f32* pos, s32 type, s32 level, s32 ai)
     if (e->atree.root != NULL) {
         AnimateATree(&e->atree, 0, 2);
     }
+#ifdef PLATFORM_PC
+    trials_enemy_made(idx);
+#endif
 }
 
 s32 enechk_num;
@@ -6148,7 +6376,7 @@ static s32 PlayersAverageLevel(void)
     s32 totalLevel = 0;
     s32 i;
 
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         if (player->state == 1) {
             activePlayers++;
             totalLevel += player->level;
@@ -6227,7 +6455,7 @@ void init_enemy_vars(int idx, f32 health, int ai)
     enemy->attack_flag = 0;
     enemy->damage = 0.0f;
     enemy->damagetype = 0;
-    for (i4 = 0; i4 < 5; i4++) {
+    for (i4 = 0; i4 < MAX_PLAYERS + 1; i4++) {
         enemy->fxhittime[i4] = 0.0f;
     }
     enemy->damagedir[0] = 0.0f;
@@ -6523,8 +6751,8 @@ void AllocEnemy(s32 type, s32 subtype)
     u8 unused[4]; /* frame space; removing it changes the code */
 
     num_etypes++;
-    if (num_etypes > 8) {
-        FatalErrorf("%d > MAX:%d ETYPES\n", num_etypes, 8);
+    if (num_etypes > ETYPES) {
+        FatalErrorf("%d > MAX:%d ETYPES\n", num_etypes, ETYPES);
     }
     enemy_type[num_etypes - 1] = type;
 
@@ -6540,8 +6768,8 @@ void LoadEnemy(s32 type, s32 subtype)
     u8 unused[4]; /* frame space; removing it changes the code */
 
     num_etypes++;
-    if (num_etypes > 8) {
-        FatalErrorf("%d > MAX:%d ETYPES\n", num_etypes, 8);
+    if (num_etypes > ETYPES) {
+        FatalErrorf("%d > MAX:%d ETYPES\n", num_etypes, ETYPES);
     }
     enemy_type[num_etypes - 1] = type;
 
@@ -6594,7 +6822,7 @@ void ResetEnemies(void)
     Enemy* e = enemies;
     s32 i;
 
-    for (i = 0; i < 25; i++) {
+    for (i = 0; i < ENEMY_SLOTS; i++) {
         e->state = 0;
         e->objgrp.node = 0;
         e->objgrp.flags = 2;
@@ -6605,6 +6833,9 @@ void ResetEnemies(void)
     }
     EnemyRootNode = MBNewNode(MBObjectParentNode, unitmat, 1);
     NumEnemies = level_data->maxenemies;
+#ifdef PLATFORM_PC
+    NumEnemies = coop_enemy_slots(NumEnemies);
+#endif
     NumVisibleEnemies = 0;
     SuicideBomberIndex = -1;
     enechk_num = -1;
@@ -6625,7 +6856,7 @@ void InitEnemies(void)
         enemy_model[i] = -1;
         enemy_loaded[i] = 0;
     }
-    for (i = 0; i < 8; i++) {
+    for (i = 0; i < ETYPES; i++) {
         enemy_type[i] = -1;
     }
     num_etypes = 0;
@@ -6791,12 +7022,12 @@ void find_closest_player(s32 idx)
     e = &enemies[idx];
     bestSpecial = 100000.0f;
 
-    for (i = 0, p = players; i < 4; i++, p++) {
+    for (i = 0, p = players; i < MAX_PLAYERS; i++, p++) {
         if (p->state == 1) {
             break;
         }
     }
-    if (i >= 4) {
+    if (i >= MAX_PLAYERS) {
         e->recognized = 0;
     }
 
@@ -6831,7 +7062,7 @@ void find_closest_player(s32 idx)
                 e->counter2 = -1;
             }
             {
-                for (; i < 4; i++, p++) {
+                for (; i < MAX_PLAYERS; i++, p++) {
                     if (p->state != 1) {
                         continue;
                     }

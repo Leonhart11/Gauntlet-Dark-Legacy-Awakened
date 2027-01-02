@@ -54,6 +54,15 @@
 #include "code/mb/vsprintf.h"
 #include "code/game/stats.h"
 #include "game/libc.h"
+#ifdef PLATFORM_PC
+#include "../../../port/host/net_game.h"
+#include "../../../port/host/trials.h"
+#include "../../../port/host/lava.h"
+#include "../../../port/host/cols.h"
+int pc_join_waiting(int port);   /* controls.c: Start was pressed for a new player, who can't pick a hero yet */
+int pc_join_any(void);
+extern s32 full_screen_inventory_up;
+#endif
 
 /*
  * code/game/gamemain.c (Xbox GAMEMAIN.OBJ): the per-frame game-mode
@@ -128,24 +137,31 @@ static const char stats_playtime_format[] = "%3d:%02d:%02d";
 static const char stats_boss_texture[] = "bosstats";
 static const char stats_tally_texture_format[] = "TALBOARD%02d";
 
-static void* stats_bg_blit[4];
-static int tbuf_treasures[4];
-static int tbuf_enemies[4];
-static int tbuf_generators[4];
-static int tbuf_playtime[4];
-static int tbuf_timer[4];
-static int tbuf_step[4];
+static void* stats_bg_blit[MAX_PLAYERS];
+static int tbuf_treasures[MAX_PLAYERS];
+static int tbuf_enemies[MAX_PLAYERS];
+static int tbuf_generators[MAX_PLAYERS];
+static int tbuf_playtime[MAX_PLAYERS];
+static int tbuf_timer[MAX_PLAYERS];
+static int tbuf_step[MAX_PLAYERS];
 /* Names and types from the Xbox PDB's global symbol stream as recorded by the
  * sibling project (tools/gdl/pdb_globals.py; the PDB itself is not available
  * here, and functions_by_module.txt does not list them). symbols.txt sizes
  * agree: 0x10, 0x10, 0x30. */
-f32 restore_pos[4][3];
-s32 soft_reset[4];
+f32 restore_pos[MAX_PLAYERS][3];
+s32 soft_reset[MAX_PLAYERS];
 void* SandglassBlit[4];
+#ifdef PLATFORM_PC
+static int stat_lx[MAX_PLAYERS] = {0, 0, 256, 256, 512, 512, 768, 768};
+static int stat_cx[MAX_PLAYERS] = {128, 128, 384, 384, 640, 640, 896, 896};
+static int stat_rx[MAX_PLAYERS] = {245, 245, 501, 501, 757, 757, 1013, 1013};
+static int stat_ty[MAX_PLAYERS] = {33, 177, 33, 177, 33, 177, 33, 177};
+#else
 static int stat_lx[4] = {0, 0, 256, 256};
 static int stat_cx[4] = {128, 128, 384, 384};
 static int stat_rx[4] = {245, 245, 501, 501};
 static int stat_ty[4] = {33, 177, 33, 177};
+#endif
 static int stat_yoff[7] = {4, 26, 46, 66, 86, 106, 126};
 
 /* This file's .sdata (0x80343C00..0x80343C28). Xbox GAMEMAIN.OBJ lists
@@ -251,7 +267,11 @@ static inline void disp_pname(Player* pp)
 {
     char buf[16];
 
+#ifdef PLATFORM_PC
+    sprintf(buf, "%s", net_shown_name(pp->index));
+#else
     sprintf(buf, "%s", pp->save.name);
+#endif
     if (strcmp(buf, "___") == 0) {
         strcpy(buf, "NO NAME");
     }
@@ -389,13 +409,13 @@ void do_show_path(void)
         break;
     }
     n = 0;
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         if (players[i].state == ACTIVE) {
             break;
         }
         n++;
     }
-    if (n == 4) {
+    if (n == MAX_PLAYERS) {
         lost_timer1 = limit;
         did_action = 1;
     }
@@ -466,7 +486,7 @@ void init_thermometer(void)
                 enabled = 0;
             }
             player++;
-        } while (player < 4);
+        } while (player < MAX_PLAYERS);
     }
 
     ThermoBlit[0] = MBNewBlit(0, 0, 392, -1, -1, -1);
@@ -647,6 +667,10 @@ void do_wave_timer(void)
             }
             WaveTimer = 0.0f;
             active = 0;
+#ifdef PLATFORM_PC
+            if (net_follows()) {   /* online the host leaves, and this PC goes along */
+            } else
+#endif
             if ((AuxLevels & 0x10) != 0 &&
                 (Options.startwave >> 8) == 12) {
                 s32 player_index;
@@ -654,7 +678,7 @@ void do_wave_timer(void)
 
                 skip_wave = 2;
                 player = players;
-                for (player_index = 0; player_index < 4;
+                for (player_index = 0; player_index < MAX_PLAYERS;
                      player_index++, player++) {
                     if (player->state != INACTIVE) {
                         restore_pos[player_index][0] = player->pos[0];
@@ -701,6 +725,33 @@ s32 SetMaxFPS(s32 fps)
 }
 
 
+#ifdef PLATFORM_PC
+static s32 pc_keep_preloaded;
+#endif
+
+#ifdef PLATFORM_PC
+/* trials.c, as a random level's scroll comes up: what game_main does below for a level that is completed, so that nothing waits for the scroll */
+void pc_level_complete(void)
+{
+    void pc_autosave_level(void);
+    s32 i;
+    s32 all = 1;
+    for (i = 0; i < MAX_PLAYERS; i++) {
+        if (players[i].state != 0 && players[i].state != 11) {
+            all = 0;
+        }
+    }
+    if (all && !net_guest() && net_level_won()) {
+        all = 0;
+    }
+    if (!all && !net_was_called_away()) {
+        PlayersSetWaveFinished(PrevWorld, PrevLevel);
+    }
+    trials_won();
+    pc_autosave_level();
+}
+#endif
+
 s32 next_world(void)
 {
     s32 world;
@@ -735,7 +786,7 @@ s32 next_world(void)
         s32 i;
 
         world = -1;
-        for (i = 0; i < 4; i++) {
+        for (i = 0; i < MAX_PLAYERS; i++) {
             Player* player;
             state = (player = &players[i])->state;
             if (state != 0 && state != 2) {
@@ -752,6 +803,14 @@ s32 next_world(void)
             world = first_wave;
         }
     }
+#ifdef PLATFORM_PC
+    if (net_guest()) {
+        /* the host may have gone elsewhere while the map screen loaded a level: that one is in memory, so it is set up
+           first (another one in its place crashed) and then left again to follow the host */
+        world = pc_keep_preloaded ? game_preload_wave : net_guest_wave(world);
+        forced = 1;
+    }
+#endif
     LoadWorldData(world);
     if (!forced && ((level_data->enabled & 1) == 0)) {
         world = NextWorldLevel(1);
@@ -766,7 +825,7 @@ s32 CheckSoftReset(void)
 {
     s32 i;
 
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         if (soft_reset[i] > 120) {
             RestartReq = 1;
         }
@@ -784,6 +843,149 @@ s32 CheckSoftReset(void)
  * a macro or an inline that compiled to nothing; its name is not known. */
 static inline void EmptyPlayerCall(int value) {}
 
+#ifdef PLATFORM_PC
+/* online, the host is gone (net_game.c): this PC's heroes are saved as they are, once and at once, and the title menu comes. A
+   loading screen, a movie or the results' loading finish first */
+static void pc_host_gone(void)
+{
+    double host_seconds(void);
+    s32 pc_host_left_save(u32 mine);   /* player.c */
+    void pc_host_left_over(void);
+    void pc_select_leave(void);        /* select.c */
+    static s32 step;                   /* 1: saved, 2: on the way out */
+    static double since;
+    u32 mine = net_host_gone();
+    s32 i;
+    if (mine == 0) {
+        step = 0;
+        return;
+    }
+    if (!(game_mode & MODE_GROUP_GAME)) {
+        step = 0;
+        pc_host_left_over();
+        net_host_gone_over();
+        return;
+    }
+    if (step == 0) {
+        step = 1;
+        net_host_gone_saved(pc_host_left_save(mine & 0xFF));
+    }
+    if (game_mode != MG_PLAY && game_mode != MG_PLAYER_SELECT && !(game_mode == MG_SHOP && shop_did_setup)) {
+        return;
+    }
+    if (options_level >= 0) {
+        end_optmenu(-1, -1);
+    }
+    if (!OptionsDone()) {
+        return;
+    }
+    if (game_mode == MG_PLAYER_SELECT) {   /* it goes to the title menu itself once the tower is loaded */
+        if (step == 1) {
+            step = 2;
+            LastFinishedWorld = -1;
+            LastFinishedLevel = -1;
+            pc_select_leave();
+        }
+        return;
+    }
+    if (step == 1) {
+        step = 2;
+        since = host_seconds();
+    }
+    if (!MBOX_BGLoadModelDone() || ((AudioStillLoading(1) || FileSystemBusy()) && host_seconds() - since < 5.0)) {
+        return;
+    }
+    step = 0;
+    quit_game = 0;
+    quit_level = 0;
+    paused = 0;
+    BGMusicStop();
+    AudioStopAll();
+    AudioEndGame();
+    for (i = 0; i < MAX_PLAYERS; i++) {
+        if (game_mode == MG_SHOP) {   /* the level they stood in is not in memory any more, as init_next_level does */
+            players[i].node = 0;
+            players[i].atree.root = 0;
+        }
+        inactivate_player(i);
+    }
+    active_players = 0;
+    TriggerCameraEnd();
+    tower_model = -1;
+    select_model = -1;
+    titlescreen_model = -1;
+    LastFinishedWorld = -1;
+    LastFinishedLevel = -1;
+    pc_host_left_over();
+    net_host_gone_over();
+    init_attract_mode(MA_TITLESCREEN);
+}
+#endif
+
+#ifdef PLATFORM_PC
+/* every frame: the UI scale of the panels, the notices over the picture, and the mouse pointer */
+static void pc_frame_notices(void)
+{
+    s32 i;
+    void gfx_hud_frame(void);
+    const void* pc_mouse(void);
+    int pc_mouse_hero_colour(void);
+    void gfx_cursor_colour(int colour);
+    void gfx_hud_menu(void);
+    if ((game_mode & MODE_GROUP_GAME) && optmenu_active != 0) {
+        gfx_hud_frame();   /* a menu over play: the panels behind it keep their UI Scale, the menu does not */
+        gfx_hud_menu();
+    }
+    if ((game_mode & MODE_GROUP_GAME) && optmenu_active == 0) {
+        int pc_pad_aim_notice(void);
+        s32 note = pc_pad_aim_notice();
+        gfx_hud_frame();   /* the status panels show: UI Scale applies to them */
+        if (note != 0 && !pc_cutscene()) {   /* the aim-mode key was pressed: say which mode is on now */
+            char* text = note == 1 ? "Cursor aim" : "Movement aim";
+            pc_draw_prompt(0.8f, 72, 24, 0, text);
+        }
+    }
+    if (game_mode & MODE_GROUP_GAME) {   /* Change Input, or a lost controller: say how to go on */
+        int pc_pad_waiting(void);
+        s32 wait = pc_pad_waiting();
+        if (wait != 0) {
+            static char text[64];
+            int pc_pad_family(int port);
+            const char *prompt_text(int family, unsigned id);
+            sprintf(text, "Player %d press %s, %s or %s", (int)wait, prompt_text(pc_pad_family(wait - 1), 0x10),
+                    prompt_text(4, 13), prompt_text(4, 1));   /* Start; Enter and the left mouse button (padart.h) */
+            pc_draw_prompt(0.7f, game_mode != MG_PLAY || optmenu_active != 0 ? 6 : 100, 22, 0, text);
+        } else if (game_mode == MG_PLAY && CurWorld == 13 && optmenu_active > 1) {   /* a page the new player does not close */
+            static char joins[64];
+            for (i = 0; i < MAX_PLAYERS && !pc_join_waiting(i); i++) {
+            }
+            if (i < MAX_PLAYERS) {
+                sprintf(joins, "Player %d joins when this page is closed", (int)i + 1);
+                pc_draw_prompt(0.7f, 6, 22, 0, joins);
+            }
+        }
+    }
+    if (game_mode & MODE_GROUP_GAME) {
+        void pc_autosave_watch(void);
+        void pc_autosave_draw(void);
+        pc_autosave_watch();
+        pc_autosave_draw();
+    }
+    {   /* a Steam Deck with the desktop's controls: they press keys, and X opens Steam's keyboard */
+        int pc_desktop_hint(void);
+        if (pc_desktop_hint() && !pc_cutscene()) {
+            pc_draw_prompt(0.6f, 6, 20, 0, "Steam's desktop controls are on");
+            static char hold[64];
+            const char *prompt_text(int family, unsigned id);
+            sprintf(hold, "Hold %s to change to game controls", prompt_text(0, 0x10));   /* the Deck's Menu button */
+            pc_draw_prompt(0.6f, 26, 20, 0, hold);
+        }
+    }
+    pc_mouse();   /* every frame: keeps the pointer shown or hidden (menu_pc.c) */
+    gfx_cursor_colour(pc_mouse_hero_colour());
+}
+#endif
+
 /* Per-frame game-mode dispatcher. */
 void game_main(void)
 {
@@ -796,17 +998,33 @@ void game_main(void)
     s32 lvl;
     s32 next;
     s32 all;
+#ifdef PLATFORM_PC
+    s32 given_up;   /* the level was not completed */
+#endif
     s32 c;
 
     frame_main++;
+#ifdef PLATFORM_PC
+    pc_frame_notices();
+#endif
     if (game_mode & MODE_GROUP_GAME) {
-        for (i = 0; i < 4; i++) {
+        for (i = 0; i < MAX_PLAYERS; i++) {
             if (soft_reset[i] > 120) {
                 RestartReq = 1;
             }
         }
     }
+#ifdef PLATFORM_PC
+    pc_host_gone();
+#endif
     if (quit_game && OptionsDone()) {
+#ifdef PLATFORM_PC
+        if (game_mode == MG_PLAY && CurWorld == 13) {
+            void pc_autosave_all(void);
+            pc_autosave_all();   /* in a level nothing is saved */
+        }
+        net_quit_game();
+#endif
         quit_game = 0;
         game_mode = MG_OVER;
         paused = 0;
@@ -815,16 +1033,21 @@ void game_main(void)
         AudioEndGame();
         timer2 = 0;
         timer1 = 240;
-        for (i = 0; i < 4; i++) {
+        for (i = 0; i < MAX_PLAYERS; i++) {
             inactivate_player(i);
         }
         active_players = 0;
         TriggerCameraEnd();
     }
+#ifdef PLATFORM_PC
+    if (quit_level && trials_finished()) {
+        quit_level = 0;   /* it is completed and saved already: nothing to give up */
+    }
+#endif
     if (quit_level) {
         if (game_mode == MG_PLAY && CurWorld != 13) {
             if (OptionsDone()) {
-                for (i = 0; i < 4; i++) {
+                for (i = 0; i < MAX_PLAYERS; i++) {
                     abort_player(i);
                 }
             }
@@ -869,7 +1092,7 @@ void game_main(void)
         FireScrollReset();
         TriggerCameraEnd();
         TowerAbort();
-        for (reset_player = 0; reset_player < 4; reset_player++) {
+        for (reset_player = 0; reset_player < MAX_PLAYERS; reset_player++) {
             inactivate_player(reset_player);
         }
         LogfilePrintf("Reset Models\n");
@@ -972,7 +1195,7 @@ void game_main(void)
         /* Empty loop needed for main.dol; see EmptyPlayerCall. */
         {
             Player* player = players;
-            for (i = 0; i < 4; i++, player++) {
+            for (i = 0; i < MAX_PLAYERS; i++, player++) {
                 if (active_players & (1 << i)) {
                     EmptyPlayerCall(player->character);
                 }
@@ -1022,6 +1245,15 @@ void game_main(void)
         if (!start_of_stage) {
             StartCompass();
         }
+#ifdef PLATFORM_PC
+        if (CurWorld == 13 && !start_of_stage && optmenu_active == 3 && !full_screen_inventory_up && pc_join_any()) {
+            end_all_optmenus();   /* the Tower Menu itself makes way, as for Manage Character; its pages are finished first */
+            if (check_active_players()) {
+                init_player_select(1);
+                break;
+            }
+        }
+#endif
         if (CurWorld == 13 && !optmenu_active && !start_of_stage) {
             if (check_active_players()) {
                 init_player_select(1);
@@ -1040,18 +1272,41 @@ void game_main(void)
             AudioEndGame();
             timer2 = 0;
             timer1 = 240;
-            for (i = 0; i < 4; i++) {
+            for (i = 0; i < MAX_PLAYERS; i++) {
                 inactivate_player(i);
             }
             active_players = 0;
             TriggerCameraEnd();
             break;
         }
+#ifdef PLATFORM_PC
+        net_play_frame();
+        {
+            void pc_late_join_frame(void);   /* port/host/latejoin.c: new players pick a hero in their panel and come in */
+            void pc_exit_jump_frame(void);   /* port/host/exitjump.c: to a hero who waits on the exit */
+            void pc_spectate_frame(void);    /* port/host/spectate.c: players who watch, and their way back */
+            pc_late_join_frame();
+            pc_spectate_frame();
+            pc_exit_jump_frame();
+            lava_frame();
+            net_draw_away();
+        }
+#endif
         world_update();
         do_items();
+#ifdef PLATFORM_PC
+        net_enemies_run(1);
+#endif
         do_enemies();
+#ifdef PLATFORM_PC
+        net_enemies_run(0);
+#endif
         enemy_update();
-        if (do_players() && !AudioStillPlaying(1)) {
+        if (do_players() && !AudioStillPlaying(1)
+#ifdef PLATFORM_PC
+            && trials_end_shown()   /* a random level's scroll with what was earned */
+#endif
+        ) {
             s32 flag2;
             lvl = (PrevWorld << 8) | (PrevLevel & 0xFF);
             if (!active_players) {
@@ -1062,7 +1317,7 @@ void game_main(void)
                 AudioEndGame();
                 timer2 = 0;
                 timer1 = 240;
-                for (i = 0; i < 4; i++) {
+                for (i = 0; i < MAX_PLAYERS; i++) {
                     inactivate_player(i);
                 }
                 active_players = 0;
@@ -1070,7 +1325,15 @@ void game_main(void)
                 break;
             }
             AudioExitAnim(2, 0);
+#ifdef PLATFORM_PC
+            net_level_ends();
+            net_level_over();
+#endif
             if (lvl == TowerWave) {
+#ifdef PLATFORM_PC
+                void pc_autosave_tower_left(void);
+                pc_autosave_tower_left();
+#endif
                 tower_model = -1;
                 select_model = -1;
                 titlescreen_model = -1;
@@ -1089,18 +1352,42 @@ void game_main(void)
             cond = cond ? 1 : 0;
             flag2 = cond;
             all = 1;
-            for (i = 0; i < 4; i++) {
+            for (i = 0; i < MAX_PLAYERS; i++) {
                 v = players[i].state;
                 if (v != 0 && v != 11) {
                     all = 0;
                 }
             }
+#ifdef PLATFORM_PC
+            if (all && !quit_level && !net_guest() && net_level_won()) {
+                all = 0;   /* the host fell, a guest took the exit: it goes on as after any completed level */
+                for (i = 0; i < MAX_PLAYERS; i++) {
+                    players[i].exit_dest = net_target();   /* where next_world goes: what the others were told */
+                }
+            }
+            given_up = !trials_finished() && (quit_level || ((all || (net_was_called_away() && c >= WORLD_OVERRIDE_BASE)) && !net_level_won()));
+            if (given_up) {
+                void pc_level_given_up(void);
+                pc_level_given_up();
+            }
+            if (net_was_called_away() && (all || c >= WORLD_OVERRIDE_BASE)) {   /* along with the host: that level is loaded, not
+                                                                                   this one again (also with no hero playing yet) */
+                game_wave = net_target();
+            } else
+#endif
             if (all) {
                 next = TowerWave;
             } else if (cond) {
                 next = recorded_wave;
             } else if (quit_level) {
                 next = TowerWave;
+#ifdef PLATFORM_PC
+            } else if ((c == 0 || c == 12) && trials_rush()) {   /* no movie and no shop before the last fight is won */
+                next = trials_rush_next();
+                for (i = 0; i < MAX_PLAYERS; i++) {
+                    players[i].exit_dest = next;   /* next_world goes by it */
+                }
+#endif
             } else if (c == 0 || c == 12) {
                 if (BossType == E_GARM) {
                     init_gamemovie(E_GARM);
@@ -1120,9 +1407,25 @@ void game_main(void)
                     next = TowerWave;
                 }
             }
+#ifdef PLATFORM_PC
+            if (trials_rush()) {
+                LastFinishedWorld = -1;   /* won before: nothing in the tower opens for it */
+                LastFinishedLevel = -1;
+            } else if (!all && !net_was_called_away() && !trials_finished()) {
+#else
             if (!all) {
+#endif
                 PlayersSetWaveFinished(PrevWorld, PrevLevel);
             }
+#ifdef PLATFORM_PC
+            if (!given_up && !((PrevWorld == 5 || PrevWorld == 6) && PrevLevel == 0) &&   /* Skorne comes: they belong together */
+                (((c < 2 || c == 12) && PrevWorld != 12) || c >= WORLD_OVERRIDE_BASE)) {   /* not into a secret level or back from it: this level is only half done */
+                void pc_autosave_level(void);
+                s32 done = trials_finished();
+                trials_won();
+                if (!done) pc_autosave_level();   /* before the results, the movie and the shop: whoever stops there keeps the level */
+            }
+#endif
             if (next != -2) {
                 if (next == TowerWave) {
                     init_shop(0);
@@ -1135,6 +1438,12 @@ void game_main(void)
                     }
                     mapLoadTime = 120;
                     game_preload_model = init_mapscreen(mapLoadTime, flag2);
+#ifdef PLATFORM_PC
+                    if (net_guest()) {
+                        game_preload_wave = game_wave;   /* the host's level is the one in memory; with the one just left here
+                                                            a guest went back and forth between it and a secret level */
+                    }
+#endif
                 }
             }
         } else {
@@ -1144,9 +1453,25 @@ void game_main(void)
         break;
     case MG_SHOP:
         c = do_shop();
+#ifdef PLATFORM_PC
+        if (c && !skip_shop) {
+            void pc_autosave_all(void);
+            pc_autosave_all();   /* what was bought and sold */
+        }
+#endif
         if (c) {
             if (c == 2 && !skip_shop) {
                 init_player_select(2);
+#ifdef PLATFORM_PC
+            } else if (c == 1 && !skip_shop && pc_join_any()) {   /* the Tower Menu's shop or inventory, and somebody waits to join */
+                for (i = 0; i < MAX_PLAYERS; i++) {
+                    if (!net_remote(i) && (players[i].state == 1 || players[i].state == 5)) {
+                        players[i].state = 3;   /* ready, as when somebody joins in the tower */
+                        player_store_in_save(&players[i]);
+                    }
+                }
+                init_player_select(1);
+#endif
             } else {
                 init_next_level();
             }
@@ -1196,7 +1521,7 @@ void SetPlayerVars(void)
     StopTime = 0;
     EnemyShrink = 1.0f;
     ActivePlayerMask = 0;
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         type = (e = &players[i])->state;
         if (type != 0) {
             nplayers++;
@@ -1344,6 +1669,29 @@ s32 ResetModels(s32 wave, s32 loadplayers, s32 preload_model)
     button_r_tex = MBOX_FindTexture("BUTTON_R", 0);
     button_u_tex = MBOX_FindTexture("BUTTON_U", 0);
     button_d_tex = MBOX_FindTexture("BUTTON_D", 0);
+#ifdef PLATFORM_PC
+    {
+        /* the PC shows these as the device in use: Steam Deck, Xbox, PlayStation, Switch, keys (port/host/prompts.c) */
+        void gfx_mark_prompt_texture(const void* data, int which);
+        MBRomTexture* MBRomTexPtr(s32 texindex);
+        s32 idx[8];
+        s32 k;
+        idx[0] = button_x_tex;   /* A */
+        idx[1] = button_tri_tex; /* B */
+        idx[2] = button_o_tex;   /* X */
+        idx[3] = button_sq_tex;  /* Y */
+        idx[4] = button_l_tex;   /* the directions, in the order of prompts.h */
+        idx[5] = button_r_tex;
+        idx[6] = button_u_tex;
+        idx[7] = button_d_tex;
+        for (k = 0; k < 8; k++) {
+            MBRomTexture* rom = idx[k] != 0 ? MBRomTexPtr(idx[k]) : NULL;
+            if (rom != NULL && rom->data != NULL) {
+                gfx_mark_prompt_texture(rom->data, k);
+            }
+        }
+    }
+#endif
     InitGameTimers();
     InitLighting(0);
     return result;
@@ -1424,6 +1772,9 @@ void TransitionBlitShow(s32 fullscreen)
 {
     f32 z;
     s32 sz;
+#ifdef PLATFORM_PC
+    PC_COLS(0);   /* a picture over the whole screen, also when the shop calls this for its columns (5 to 8 players) */
+#endif
 
     if (fullscreen != 0) {
         z = 100.0f;
@@ -1456,7 +1807,7 @@ void init_moving_objects(s32 p_flag) /* not read; attract.c's only call passes 1
     Enemy* e = enemies;
     s32 i;
 
-    for (i = 0; i < 25; i++, e++) {
+    for (i = 0; i < ENEMY_SLOTS; i++, e++) {
         e->state = INACTIVE;
         e->objgrp.node = 0;
     }
@@ -1484,6 +1835,9 @@ void init_next_level(void)
         comeback = 0;
     }
 
+#ifdef PLATFORM_PC
+    net_level_over();
+#endif
     quit_level = 0;
     AudioReset(0);
     ClearErrors();
@@ -1500,14 +1854,29 @@ void init_next_level(void)
     can_join_timer = 0;
 
     if (tower_model < 0) {
+#ifdef PLATFORM_PC
+        pc_keep_preloaded = game_preload_model >= 0;
+#endif
         next_world();
+#ifdef PLATFORM_PC
+        pc_keep_preloaded = 0;
+#endif
         if (game_preload_wave != game_wave) {
             game_preload_model = -1;
         }
         skip_wave = 0;
+#ifdef PLATFORM_PC
+        net_level_begin();
+        trials_level();
+#endif
         ResetModels(game_wave, 1, game_preload_model);
         AllocMBMem();
     } else {
+#ifdef PLATFORM_PC
+        game_wave = TowerWave;
+        net_level_begin();
+        trials_level();
+#endif
         ResetModels(TowerWave, 1, tower_model);
         AllocMBMem();
     }
@@ -1519,7 +1888,7 @@ void init_next_level(void)
     SetScrollLevelMsgList(0, level_data->name);
     {
         Enemy* e = enemies;
-        for (i = 0; i < 25; i++, e++) {
+        for (i = 0; i < ENEMY_SLOTS; i++, e++) {
             e->state = 0;
             e->objgrp.node = 0;
         }
@@ -1531,12 +1900,16 @@ void init_next_level(void)
 
     if (CurWorld == 13) {
         s32 one = 1;
-        for (i = 0, p = players; i < 4; i++, p++) {
+        for (i = 0, p = players; i < MAX_PLAYERS; i++, p++) {
             Player* player = p;
             s32 st = player->state;
             if (st == 1) {
                 player_store_in_save(p);
             } else if (st == 11) {
+#ifdef PLATFORM_PC
+                s32 pc_fallen_back(s32 pidx);
+                if (!pc_fallen_back(i))
+#endif
                 PlayerRestoreState(i);
                 player->state = one;
             }
@@ -1548,9 +1921,15 @@ void init_next_level(void)
         stage_playtime = 0;
     }
 
+#ifdef PLATFORM_PC
+    {
+        void coop_level_start(int reload);
+        coop_level_start(reload); /* co-op: fallen heroes return, the party is counted */
+    }
+#endif
     InitCamera(0);
     {
-        for (i = 0, p = players; i < 4; i++, p++) {
+        for (i = 0, p = players; i < MAX_PLAYERS; i++, p++) {
             p->exit_dest = game_wave;
             p->node = 0;
             p->atree.root = 0;
@@ -1575,7 +1954,7 @@ void init_next_level(void)
     }
 
     if (reload == 0) {
-        for (i = 0; i < 4; i++) {
+        for (i = 0; i < MAX_PLAYERS; i++) {
             Player* player = &players[i];
             if (player->state != INACTIVE) {
                 if (CurWorld == 13) {
@@ -1601,6 +1980,12 @@ void init_next_level(void)
         LoadStage();
         recorded_wave = -1;
     }
+#ifdef PLATFORM_PC
+    {
+        void pc_autosave_stage(s32 again);
+        pc_autosave_stage(reload);
+    }
+#endif
 
     BGMusicStart();
     SetPlayerWindows(0);
@@ -1616,13 +2001,16 @@ void init_next_level(void)
             RuneDispTimer = 300;
         }
         if (mt == 13) {
-            for (i = 0, p = players; i < 4; i++, p++) {
+            for (i = 0, p = players; i < MAX_PLAYERS; i++, p++) {
                 if (p->state == ACTIVE) {
                     p->save_backup = p->save;
                 }
             }
         }
     }
+#ifdef PLATFORM_PC
+    net_level_ready();
+#endif
 }
 
 /* Second-stage init after main_init (main calls it): controls, atree
@@ -1687,7 +2075,10 @@ s32 do_stats_display(void)
     int done = 1;
 
     DrawTextScaled(-256, 0, 7, TEXT_RGB_WHITE, 0.75f, stats_title);
-    for (i = 0, p = players; i < 4; i++, p++) {
+#ifdef PLATFORM_PC
+    PC_COLS(PC_COLS_SCREEN);
+#endif
+    for (i = 0, p = players; i < MAX_PLAYERS; i++, p++) {
         if (p->state != 1 && p->state != 5 && p->state != 4) {
             continue;
         }
@@ -1783,7 +2174,7 @@ s32 do_stats_display(void)
     WritePlayerInfo(-1);
     DoAudioTallySFX(aud);
     if (done) {
-        for (i = 0; i < 4; i++) {
+        for (i = 0; i < MAX_PLAYERS; i++) {
             MBRemoveBlit(stats_bg_blit[i]);
         }
         ShopMusicEnd();

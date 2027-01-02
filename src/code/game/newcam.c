@@ -10,6 +10,10 @@
 #include "code/mb/mb_window.h"
 #include "code/mb/mb_tree.h"
 #include "code/mb/pb_window.h"
+#ifdef PLATFORM_PC
+#include "../../../port/host/party.h"
+#include "../../../port/host/net_game.h"
+#endif
 #include "code/game/gauntworld.h"
 #include "code/game/items.h"
 #include "code/game/clock.h"
@@ -20,6 +24,11 @@
 #include "code/game/gamedefs.h"
 #include "code/game/worldcol.h"
 #include "game/libc.h"
+#ifdef PLATFORM_PC
+#include <string.h>
+#include "../../../port/host/settings.h"
+int gfx_game_fps(void);
+#endif
 
 /* code/game/newcam.c: Xbox NEWCAM.OBJ, .text 0x8006DC2C-0x80070A60 (23 functions).
  *
@@ -78,6 +87,32 @@ typedef NcVec3 Vec3;
 
 /* View of Player (code/game/player.h, 0x335C): the fields the camera reads.
  * 0x14..0x74 of Player is an OBJGRP (worldmat, attn_pos, coll_pos). */
+#ifdef PC_PTR8 /* Player's own places */
+#include <stddef.h>
+typedef struct NcPlayer {
+    u8  _000[offsetof(Player, pos)];
+    f32 pos[3];
+    u8  _050[offsetof(Player, col_pos) - offsetof(Player, pos) - 12];
+    f32 campos[3];
+    u8  _060[offsetof(Player, effectpos) - offsetof(Player, col_pos) - 12];
+    Vec3 clip_pos;
+    u8  _070[offsetof(Player, saved_pos) - offsetof(Player, effectpos) - 12];
+    f32 altpos[3];
+    s32 state;
+    u8  _0EC[offsetof(Player, col_radius) - offsetof(Player, state) - 4];
+    f32 collision_radius;
+    f32 collision_height;
+    u8  _858[offsetof(Player, floor_base) - offsetof(Player, col_height) - 4];
+    f32 floor_y;
+    u8  _8B8[offsetof(Player, floor_cur) - offsetof(Player, floor_base) - 4];
+    f32 camera_floor_y;
+    u8  _8D0[offsetof(Player, hud_flags) - offsetof(Player, floor_cur) - 4];
+    s16 ncflags;
+    u8  _966[sizeof(Player) - offsetof(Player, hud_flags) - 2];
+} __attribute__((aligned(8))) NcPlayer;
+typedef char nc_player_check[offsetof(NcPlayer, state) == offsetof(Player, state) && offsetof(NcPlayer, collision_height) == offsetof(Player, col_height) &&
+                             offsetof(NcPlayer, ncflags) == offsetof(Player, hud_flags) && sizeof(NcPlayer) == sizeof(Player) ? 1 : -1];
+#else
 typedef struct NcPlayer {
     u8  _000[0x044];
     f32 pos[3];        /* 0x044 world position (OBJGRP worldmat[3]) */
@@ -99,6 +134,7 @@ typedef struct NcPlayer {
     s16 ncflags;       /* 0x964 Player hud_flags; 0x20 (attached) excludes the player from CalcDist/CamGetPlayerAvgPos and selects altpos in GetPlayerAvgPos */
     u8  _966[0x335C - 0x966];
 } NcPlayer;            /* 0x335C */
+#endif
 
 /* .bss (Xbox NEWCAM.OBJ statics) */
 static struct newcam  DebugCamera;
@@ -334,6 +370,120 @@ static inline s32 LimitDist(struct newcam *cam, f32 accl) {
     return 0.0 != sum;
 }
 
+#ifdef PLATFORM_PC
+/* ---- the original's camera at every frame rate ----
+ * The GameCube's camera stands at the average of its last nine frames' targets, a quarter of a second at 30 fps but far
+ * less with shorter frames. Here the targets are kept with their times, and the camera averages the same length of time.
+ * The game's own ring of nine stays filled in, one entry per GameCube frame: whoever writes to it (the start of a level,
+ * party.c) is followed from there. */
+#define TRAIL_SIZE 256
+#define TRAIL_TICKS 16.0   /* from the first to the last of nine frames, in 60 Hz ticks */
+typedef struct TrailPoint { f64 at; f32 v[4]; } TrailPoint;   /* target x y z, distance */
+static TrailPoint pc_trail[TRAIL_SIZE];
+static s32 pc_trail_n;             /* points so far; the newest is at (n - 1) % TRAIL_SIZE */
+static f64 pc_trail_now;
+static struct { NcVec3 pos[9]; f32 dist[9]; s32 index; } pc_trail_ring;   /* the game's ring as left here */
+static s32 pc_trail_on;            /* set around StdCamUpdate's own update: the only one that takes a frame's time */
+static f32 pc_zoom_done;           /* StdCamStartUpdate's frames so far, with the fraction */
+
+static s32 pc_cam_original(void) {
+    return gfx_game_fps() != 30;
+}
+
+static TrailPoint *pc_trail_point(s32 back) {   /* 0: the newest */
+    return &pc_trail[(pc_trail_n - 1 - back) % TRAIL_SIZE];
+}
+
+/* before UpdateCam puts the new target in the ring */
+static void pc_trail_begin(struct newcam *cam) {
+    s32 i;
+    if (pc_trail_n > 0 && memcmp(pc_trail_ring.pos, cam->histAttnPos, sizeof pc_trail_ring.pos) == 0 &&
+        memcmp(pc_trail_ring.dist, cam->histDist, sizeof pc_trail_ring.dist) == 0 && pc_trail_ring.index == cam->histIndex) {
+        return;
+    }
+    pc_trail_n = 0;
+    pc_trail_now = 0.0;
+    for (i = 1; i <= CAM_HIST_SIZE; i++) {   /* the oldest first */
+        s32 k = (cam->histIndex + i) % CAM_HIST_SIZE;
+        TrailPoint *p = &pc_trail[pc_trail_n++];
+        p->at = 2.0 * (i - CAM_HIST_SIZE);
+        p->v[0] = cam->histAttnPos[k].x;
+        p->v[1] = cam->histAttnPos[k].y;
+        p->v[2] = cam->histAttnPos[k].z;
+        p->v[3] = cam->histDist[k];
+    }
+}
+
+static void pc_trail_add(const f32 *target) {
+    TrailPoint *p;
+    f32 dist = pc_trail_point(0)->v[3];
+    pc_trail_now += vb_elapsed_f;
+    if (pc_trail_now - pc_trail_point(1)->at >= 0.1) {   /* closer together than that, the newest one moves on */
+        pc_trail_n++;
+        if (pc_trail_n > 2 * TRAIL_SIZE) {
+            pc_trail_n -= TRAIL_SIZE;
+        }
+    }
+    p = pc_trail_point(0);
+    p->at = pc_trail_now;
+    p->v[0] = target[0];
+    p->v[1] = target[1];
+    p->v[2] = target[2];
+    p->v[3] = dist;
+}
+
+static s32 pc_trail_count(void) {
+    return pc_trail_n < TRAIL_SIZE ? pc_trail_n : TRAIL_SIZE;
+}
+
+/* value c at a time; before the first point: the first */
+static f32 pc_trail_at(s32 c, f64 at) {
+    s32 i, n = pc_trail_count();
+    for (i = 0; i + 1 < n; i++) {
+        const TrailPoint *b = pc_trail_point(i), *a = pc_trail_point(i + 1);
+        if (at >= a->at) {
+            return b->at > a->at ? a->v[c] + (b->v[c] - a->v[c]) * (f32)((at - a->at) / (b->at - a->at)) : b->v[c];
+        }
+    }
+    return pc_trail_point(n - 1)->v[c];
+}
+
+/* value c's average over the last TRAIL_TICKS */
+static f32 pc_trail_average(s32 c) {
+    f64 from = pc_trail_now - TRAIL_TICKS, sum = 0.0, t1 = pc_trail_now;
+    f32 v1 = pc_trail_point(0)->v[c];
+    s32 i, n = pc_trail_count();
+    for (i = 1; i < n && t1 > from; i++) {
+        const TrailPoint *a = pc_trail_point(i);
+        f64 t0 = a->at < from ? from : a->at;
+        f32 v0 = a->at < from ? pc_trail_at(c, from) : a->v[c];
+        sum += 0.5 * (v0 + v1) * (t1 - t0);
+        t1 = t0;
+        v1 = v0;
+    }
+    if (t1 > from) {
+        sum += v1 * (t1 - from);
+    }
+    return (f32)(sum / TRAIL_TICKS);
+}
+
+/* the game's ring as the GameCube would have filled it */
+static void pc_trail_end(struct newcam *cam) {
+    s32 i;
+    for (i = 0; i < CAM_HIST_SIZE; i++) {
+        f64 at = pc_trail_now - 2.0 * (CAM_HIST_SIZE - 1 - i);
+        cam->histAttnPos[i].x = pc_trail_at(0, at);
+        cam->histAttnPos[i].y = pc_trail_at(1, at);
+        cam->histAttnPos[i].z = pc_trail_at(2, at);
+        cam->histDist[i] = pc_trail_at(3, at);
+    }
+    cam->histIndex = CAM_HIST_SIZE - 1;
+    memcpy(pc_trail_ring.pos, cam->histAttnPos, sizeof pc_trail_ring.pos);
+    memcpy(pc_trail_ring.dist, cam->histDist, sizeof pc_trail_ring.dist);
+    pc_trail_ring.index = cam->histIndex;
+}
+#endif
+
 s32 UpdateCam(struct newcam *cam) {
     f32 avgpos[4];
     TRANSMITTER *src;
@@ -347,6 +497,12 @@ s32 UpdateCam(struct newcam *cam) {
     if (!CamGetPlayerAvgPos(avgpos, 5)) {
         return 1;
     }
+#ifdef PLATFORM_PC
+    if (pc_trail_on) {
+        pc_trail_begin(cam);
+        pc_trail_add(avgpos);
+    }
+#endif
     cam->histIndex = (cam->histIndex + 1) % CAM_HIST_SIZE;
     cam->histAttnPos[cam->histIndex].x = avgpos[0];
     cam->histAttnPos[cam->histIndex].y = avgpos[1];
@@ -366,6 +522,14 @@ s32 UpdateCam(struct newcam *cam) {
 
     /* PS2 passes &MAX_ATTN_ACCL and MAX_DIST_ACCL; neither is read and GC has
      * neither variable, so NULL and 0.0f stand in for them */
+#ifdef PLATFORM_PC
+    if (pc_trail_on) {
+        cam->attn.x = pc_trail_average(0);
+        cam->attn.y = pc_trail_average(1);
+        cam->attn.z = pc_trail_average(2);
+        moved = 1;
+    } else
+#endif
     moved = LimitTranslate(cam, NULL);
 
     inner = level_data->camera;
@@ -373,7 +537,13 @@ s32 UpdateCam(struct newcam *cam) {
         cam->cur_max_dist = inner->minrad;
     } else if (NumInGamePlayers == 1 && camPerformanceTest == 0) {
         cam->cur_max_dist = inner->minrad * ADJUST_MAX_RAD_1PLAYER;
+#ifdef PLATFORM_PC
+    /* the tower's realm areas (delay 20 and 25) bring the camera closer with several heroes: here they keep the
+     * distance of the rest of the tower */
+    } else if (src->delay == 0 || CurWorld == 13) {
+#else
     } else if (src->delay == 0) {
+#endif
         cam->cur_max_dist = inner->maxrad * ADJUST_MAX_RAD;
     } else {
         cam->cur_max_dist = src->delay;
@@ -381,6 +551,19 @@ s32 UpdateCam(struct newcam *cam) {
     cam->histDist[cam->histIndex] =
         CalcDist(&cam->lookdir, &cam->histAttnPos[cam->histIndex], cam->normal, cam->yaw, cam->cur_max_dist);
 
+#ifdef PLATFORM_PC
+    /* Party Cameras: heroes may walk farther apart before one gets a window. CalcDist itself shows everyone at any distance */
+    if (inner->minrad < inner->maxrad) {
+        cam->histDist[cam->histIndex] = party_zoom(cam->histDist[cam->histIndex], cam->cur_max_dist);
+        cam->cur_max_dist = party_zoom_max(cam->cur_max_dist, inner->maxrad * ADJUST_MAX_RAD);
+    }
+    if (pc_trail_on) {
+        pc_trail_point(0)->v[3] = cam->histDist[cam->histIndex];
+        cam->dist = pc_trail_average(3);
+        zoomed = 1;
+        pc_trail_end(cam);
+    } else
+#endif
     zoomed = LimitDist(cam, 0.0f);
 
     CamUpdate(cam);
@@ -391,7 +574,7 @@ s32 UpdateCam(struct newcam *cam) {
 s32 StdCamUpdate(void) {
     s32 skipUpdate;
 
-    if (paused != 0 || vb_elapsed == 0) {
+    if (paused != 0 || VB_SMOOTH(vb_elapsed) == 0) {
         return 1;
     }
     if (StdCam == NULL) {
@@ -421,7 +604,14 @@ s32 StdCamUpdate(void) {
         }
         return 1;
     }
+#ifdef PLATFORM_PC
+    pc_trail_on = pc_cam_original();
+#endif
     UpdateCam(StdCam);
+#ifdef PLATFORM_PC
+    pc_trail_on = 0;
+    party_frame();
+#endif
     return 1;
 }
 
@@ -467,7 +657,24 @@ void StdCamStartUpdate(void) {
     u8 unused[52];
     f64 d;
     s32 i;
+#ifdef PLATFORM_PC
+    f32 part = 1.0f;   /* of one of the original's 11 steps */
+#define ZOOM_STEP(v) (v) * part
+#else
+#define ZOOM_STEP(v) v
+#endif
 
+#ifdef PLATFORM_PC
+    if (ZOOM_FRAMES == MAX_ZOOM_FRAMES) {
+        pc_zoom_done = 0.0f;
+    }
+    if (pc_cam_original()) {
+        part = pc_frames30;
+        if (part > MAX_ZOOM_FRAMES + 1 - pc_zoom_done) {
+            part = MAX_ZOOM_FRAMES + 1 - pc_zoom_done;
+        }
+    }
+#endif
     if (ZOOM_FRAMES == MAX_ZOOM_FRAMES) {
         CamReset(&dCam);
         CamInit(&dCam, StartTransmitter);
@@ -505,27 +712,27 @@ void StdCamStartUpdate(void) {
             StdCam->attn_vel_dir.z * (1.0 / MAX_ZOOM_FRAMES);
     }
 
-    if ((d = StdCam->yaw + StdCam->yaw_vel) > 3.141592654) {
+    if ((d = StdCam->yaw + ZOOM_STEP(StdCam->yaw_vel)) > 3.141592654) {
         d -= 6.283185308;
     } else if (d <= -3.141592654) {
         d = 6.283185308 + d;
     }
     StdCam->yaw = d;
 
-    if ((d = StdCam->pitch + StdCam->pitch_vel) > 3.141592654) {
+    if ((d = StdCam->pitch + ZOOM_STEP(StdCam->pitch_vel)) > 3.141592654) {
         d -= 6.283185308;
     } else if (d <= -3.141592654) {
         d = 6.283185308 + d;
     }
     StdCam->pitch = d;
 
-    StdCam->dist += StdCam->dist_vel;
+    StdCam->dist += ZOOM_STEP(StdCam->dist_vel);
     StdCam->attn.x =
-        StdCam->attn.x + StdCam->attn_vel_dir.x;
+        StdCam->attn.x + ZOOM_STEP(StdCam->attn_vel_dir.x);
     StdCam->attn.y =
-        StdCam->attn.y + StdCam->attn_vel_dir.y;
+        StdCam->attn.y + ZOOM_STEP(StdCam->attn_vel_dir.y);
     StdCam->attn.z =
-        StdCam->attn.z + StdCam->attn_vel_dir.z;
+        StdCam->attn.z + ZOOM_STEP(StdCam->attn_vel_dir.z);
 
     StdCam->histIndex =
         (StdCam->histIndex + 1) % CAM_HIST_SIZE;
@@ -540,6 +747,13 @@ void StdCamStartUpdate(void) {
 
     CamUpdate(StdCam);
 
+#ifdef PLATFORM_PC
+    pc_zoom_done += part;
+    if (pc_cam_original()) {   /* the frame the original would be at; its first one only once */
+        s32 left = MAX_ZOOM_FRAMES - (s32)pc_zoom_done;
+        ZOOM_FRAMES = pc_zoom_done >= MAX_ZOOM_FRAMES + 0.999f ? 0 : left > 1 ? left : 1;
+    }
+#endif
     if (ZOOM_FRAMES <= 0) {
         for (i = 0; i < 9; i++) {
             UpdateCam(StdCam);
@@ -605,6 +819,11 @@ inline f32 CalcDistPlaneDist(f32 *p, NcVec3 *n, f32 bd, f32 inv) {
 
 inline s32 CalcDistPlayerValid(NcPlayer *p) {
     s32 ok = 0;
+#ifdef PLATFORM_PC
+    if (party_apart(p - (NcPlayer *)players) || net_camera_skips(p - (NcPlayer *)players)) {
+        return 0;
+    }
+#endif
     if (!(p->ncflags & 0x20) && CalcDistPlayerStateLive(p)) {
         ok = 1;
     }
@@ -624,7 +843,20 @@ f32 CalcDist(Vec3 *lookdir, Vec3 *attn, NcPlane *normal, f32 yaw, f32 maxDist) {
     s32 i;
     s32 j;
 
+#ifdef PLATFORM_PC
+    {   /* where the camera backs off and heroes are stopped (or get a window) follows a picture wider than 16:9. Each PC
+         * does this for its own heroes only (net_camera_skips), so the players' screens may differ */
+        float gfx_extra_wide(void);
+        f32 angle = MboxWinPtr->hviewang, k = gfx_extra_wide();
+        if (k > 1.0f) {
+            MboxWinPtr->hviewang = 2.0 * atan(k * tan(angle / 2.0));
+        }
+        CalcFrustrumNormals(lookdir, attn, normal, yaw);
+        MboxWinPtr->hviewang = angle;
+    }
+#else
     CalcFrustrumNormals(lookdir, attn, normal, yaw);
+#endif
     if (level_data->camera->minrad == level_data->camera->maxrad) {
         return level_data->camera->minrad;
     }
@@ -638,7 +870,7 @@ f32 CalcDist(Vec3 *lookdir, Vec3 *attn, NcPlane *normal, f32 yaw, f32 maxDist) {
     for (i = 0; i < 4; i++) {
         invDenom = 1.0f / CalcDistDotVec(*lookdir, normal[i].normal);
         nDotAttn = CalcDistDotVec(*attn, normal[i].normal);
-        for (j = 0; j < 4; j++) {
+        for (j = 0; j < MAX_PLAYERS; j++) {
             e = &((NcPlayer *)players)[j];
             if (CalcDistPlayerValid(e)) {
                 hi = e->campos;
@@ -822,6 +1054,9 @@ void StdCamInit(s32 comeback) {
 }
 
 
+#ifdef PLATFORM_PC /* this unit's own static copy, apart from controls.c's sqrtf (controls.h) */
+#define sqrtf newcam_sqrtf
+#endif
 static inline f32 sqrtf(f32 x) {
     static const f64 _half = .5;
     static const f64 _three = 3.0;
@@ -909,7 +1144,7 @@ f32 GetPlayerAvgPos(f32 *avgpos, f32 *minp, f32 *maxp, s32 mode) {
     min[0] = 1e20f;
     min[1] = 1e20f;
     min[2] = 1e20f;
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         if (((NcPlayer *)players)[i].state == 1) {
             if (((NcPlayer *)players)[i].ncflags & 0x20) {
                 pos = ((NcPlayer *)players)[i].altpos;
@@ -975,6 +1210,11 @@ inline s32 CamIsPlayerStateLive(s32 t) {
 
 inline s32 CamIsPlayerValid(NcPlayer *pp) {
     s32 ok = 0;
+#ifdef PLATFORM_PC
+    if (party_apart(pp - (NcPlayer *)players) || net_camera_skips(pp - (NcPlayer *)players)) {
+        return 0;
+    }
+#endif
     if (!(pp->ncflags & 0x20) && CamIsPlayerStateLive(pp->state)) {
         ok = 1;
     }
@@ -1003,7 +1243,7 @@ s32 CamGetPlayerAvgPos(f32 *avgpos, s32 flags) {
     min[1] = 1e20f;
     max[2] = -1e20f;
     min[2] = 1e20f;
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         e = &((NcPlayer *)players)[i];
         if (CamIsPlayerIndexValid(i)) {
             count++;

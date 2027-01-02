@@ -29,7 +29,11 @@ typedef struct STRINGFONT { /* 0x14 - one font descriptor (Xbox STRINGFONT) */
 } STRINGFONT;
 
 typedef struct STRINGINFO {  /* 0x44 - one loaded text/*.rom message WAD (Xbox STRINGINFO) */
+#ifdef PC_PTR8
+    sptr Wad[3];
+#else
     /* 0x00 */ u8 Wad[0xC];   /* archive handle */
+#endif
     /* 0x0C */ STRINGFONT* Fonts;
     /* 0x10 */ u8* Text;
     /* 0x14 */ s32* TextOff;
@@ -85,6 +89,17 @@ s32 DrawTextMLines(f32 scale, s32 x, s32 y, s32 font, s32 color, char *str);
 s32 FontStringWidth(char *str, s32 font, f32 scale);
 void DrawGlowText(f32 scale, s32 x, s32 y, char *text);
 s32 DrawGlowTextMLines(f32 scale, s32 x, s32 y, char *text);
+#ifdef PLATFORM_PC
+/* these know how wide the picture is (4:3, or wider): see btext.c */
+s32 pc_draw_prompt(f32 scale, s32 y, s32 step, s32 glow, const char *text);
+MBTextMsg *pc_draw_label(s32 cx, s32 y, s32 font, s32 color, f32 scale, const char *text, s32 keep);
+struct OBJGRP;
+MBTextMsg *pc_draw_world_label(struct OBJGRP *obj, f32 *offset, const f32 *pos, s32 dy, f32 low, s32 font, f32 scale, const char *text, s32 keep);
+void pc_place_labels(void);   /* main.c: once the camera stands for this frame */
+f32 pc_fit_scale(const char *text, s32 font, f32 scale, s32 room);
+char *pc_color_word(s32 color, s32 caps);        /* a hero's color (Player.class_id) and class (Player.character) in words, */
+char *pc_class_word(s32 character, s32 caps);    /* "TEAL", "VALKYRIE" or "Teal", "Valkyrie"; never NULL */
+#endif
 s32 TextMLines(char *instr);
 s32 TextHeightMLines(s32 font, char *str, f32 scale);
 s32 FixMLineText(char *instr, char *outstr, char **strp);

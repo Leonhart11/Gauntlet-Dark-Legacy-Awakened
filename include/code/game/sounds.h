@@ -22,7 +22,7 @@ extern u32 snd_volsfx_idx;
 extern s32 audio_select_state;
 extern s32 BGMusicCurVol;
 extern const ElevSound sElevPairNone;
-extern long pantab[5];
+extern long pantab[MAX_PLAYERS + 1];
 extern char elev_desc[6][8];
 extern long snd_mapdot[14];
 extern long snd_tally[14];
@@ -102,6 +102,9 @@ void AudioPickupRune(s32 player);
 void AudioPickupSpecial(s32 player, s32 subtype, u32 sp);
 void AudioPickupGold(s32 player, s32 value);
 void AudioPickup(s32 player);
+#ifdef PLATFORM_PC
+void AudioJunk(s32 player);
+#endif
 void AudioOpenChest(f32 *pos);
 s32 AudioDoor(f32 *pos, s32 type);
 void AudioBridgeClose(f32 *pos);

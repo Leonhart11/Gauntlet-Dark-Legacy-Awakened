@@ -48,6 +48,35 @@
 #include "game/fileinfo.h"
 #include "code/game/player.h"
 
+/* the white hit flash lasts two GameCube frames and the glow loses 16 in each; the PC counts both in 64ths */
+#ifdef PLATFORM_PC
+#define FLASH_FRAMES (2 * 64)
+#define GLOW_FULL (0xFF * 64)
+#define GLOW_VALUE(v) ((v) / 64)
+#define GLOW_FADE pc_parts30(16)
+#define FLASH_COUNT(n) ((n) = (n) > pc_parts30(1) ? (n) - pc_parts30(1) : 0)
+static s32 pc_parts30(s32 n) {
+    s32 parts = (s32)(64.0f * n * pc_frames30 + 0.5f);
+    return parts > 0 || pc_frames30 == 0.0f ? parts : 1;
+}
+#else
+#define FLASH_FRAMES 2
+#define GLOW_FULL 0xFF
+#define GLOW_VALUE(v) v
+#define GLOW_FADE 16
+#define FLASH_COUNT(n) (n)--
+#endif
+#ifdef PLATFORM_PC
+/* Coop Scaling: every use of the level's enemy health and damage here also takes the party's size (1.0 when it is off) */
+#include "../../../port/host/coop.h"
+#include "../../../port/host/net_game.h"
+#include "../../../port/host/trials.h"
+#include "../../../port/host/trialmods.h"
+#include "../../../port/host/rewards.h"
+#define ene_health ene_health * coop_critter_health(critter->index, 0)   /* as when it was made: heroes join and leave */
+#define ene_damage ene_damage * coop_enemy_damage()
+#endif
+
 /*
  * critter.c: Xbox CRITTER.OBJ.  Every GC function name appears in the Xbox
  * CRITTER.OBJ function list (research/xbox_symbols/functions_by_module.txt);
@@ -179,7 +208,11 @@ extern f32   NormalVector2D(f32 *vector);
 /* ml_fmath.c defines it returning f64; CritterCalcTarget was compiled against
  * an f32 return (declaring f64 adds an frsp there).  ml_fmath.o itself
  * compiles the same with an f32 return. */
+#ifdef _WIN64      /* what it really returns; in 32-bit code both come back in the same register */
+extern f64   SlowNormalVector(f32 *vector);
+#else
 extern f32   SlowNormalVector(f32 *vector);
+#endif
 extern f32   fqdist(f32 x, f32 z);
 extern void  CopyMat3(const f32 *src, f32 *dst);
 extern void  CopyMat4(const f32 *src, f32 *dst);
@@ -219,7 +252,7 @@ extern MLFILE *StartFileRead(char *wad, char *name, int mode, int size,
  *   PTRN 0x50 CritterPattern        TYPE 0x140 CritterPackedType */
 typedef struct CritterFileHeader {
     s32 initialized;
-    s32 wad[3];
+    sptr wad[3];
     s32 ncrittypes;
     CritterPackedType *crittypes;
     s32 ncritdesc;
@@ -256,23 +289,42 @@ typedef struct CritterAddAnim {
 /* code/mb/ml_fmath.c; see the note at AllocFile.  ml_fmath.c defines
  * YawMat3(matrix, angle); this file's calls evaluate the angle first, and
  * declaring (matrix, angle) fails the build (P15). */
+#ifdef PLATFORM_PC   /* there the order on the call counts */
+extern void  (YawMat3)(f32 *matrix, f32 angle);
+#define YawMat3(angle, matrix) (YawMat3)(matrix, angle)
+#else
 extern void  YawMat3(f32 angle, f32 *matrix);
+#endif
 extern void  WPitchMat3(f32 *matrix, f32 angle);
 extern void  YawVec3(f32 *source, f32 *out, f32 angle);
 extern void  PitchVec3(f32 *source, f32 *out, f32 angle);
 extern f32   Random(f32 range);
 /* ml_mem.c defines it returning u8; CritterInitHeader was compiled against an
  * int return and truncates later (declaring u8 fails the build). */
+#ifdef PC_PTR8
+extern u8    MBSetupWad(void *wad, char *base);
+extern void *MBGetFromWad(void *wad, u32 key, s32 *sizeOut);
+#else
 extern s32   MBSetupWad(s32 *wad, s32 base);
 extern s32   MBGetFromWad(s32 *wad, s32 key, s32 *sizeOut);
+#endif
 struct mbnode;
 /* code/mb/ml_fmath.c; see the note at AllocFile. */
 extern f32   unitmat[12];
 /* Xbox CRITTER.OBJ data (shadowdesc, crit_player_roar_damage_mul,
  * crit_player_damage_mul); GC .data 0x8011AEA0..0x8011AED4. */
+#ifdef PLATFORM_PC /* this unit's own copy: CodeWarrior let the static shadow enemy.h's extern */
+#define shadowdesc critter_shadowdesc
+#endif
 static char *shadowdesc[3] = { "SHADOW1L1", "SHADOW2L1", "SHADOW3L1" };
+#ifdef PLATFORM_PC
+/* by the number of heroes; five to eight together hurt a boss as much as four do (0.8 of one hero alone) */
+static f32 crit_player_roar_damage_mul[MAX_PLAYERS + 1] = { 1.0f, 1.0f, 1.5f, 2.0f, 2.0f, 2.0f, 2.0f, 2.0f, 2.0f };
+static f32 crit_player_damage_mul[MAX_PLAYERS + 1] = { 1.0f, 1.0f, 0.5f, 0.3f, 0.2f, 0.16f, 0.1333f, 0.1143f, 0.1f };
+#else
 static f32 crit_player_roar_damage_mul[5] = { 1.0f, 1.0f, 1.5f, 2.0f, 2.0f };
 static f32 crit_player_damage_mul[5] = { 1.0f, 1.0f, 0.5f, 0.3f, 0.2f };
+#endif
 /* .sbss 0x8034464C..0x80344670, allocated in reverse declaration order after
  * crit_skipcol.  Xbox CRITTER globals: the sibling project gives these names
  * as the PDB's ("public SBSS objects, Xbox CRITTER names"), with widths
@@ -407,7 +459,7 @@ void CritterAllocType(void *header, void *crittype, s32 load);
 void CritterLoadFinish(CritterPackedType *);
 void CritterInitAllMoves(void);
 void CritterInitMoves(CritterPackedType *);
-void CritterInitSfx(CritterFileHeader *, int, int);
+void CritterInitSfx(CritterFileHeader *, int, sptr);
 void CritterInitHeader(void *header, void *mem);
 
 /* code/mb/ml_fmath.c; see the note at AllocFile. */
@@ -434,7 +486,7 @@ CritterFileHeader CritterHeader[4];
 void *CritterMem[4];
 s32 SafeRockItemIdx[16];
 f32 SafeRockActiveCounter[16];
-f32 CritterPlayerNTargets[4];
+f32 CritterPlayerNTargets[MAX_PLAYERS];
 
 /* Forward declarations. */
 s32 SafeRockNearestTarget(s32 pidx);
@@ -500,6 +552,9 @@ static inline f32 CritterSwapF(f32 v)
 
 static inline u32 CritterSwap32(u32 v)
 {
+#ifdef PLATFORM_PC /* the files are little-endian (PS2 tools), as the PC is: nothing to swap */
+    return v;
+#endif
     u32 r;
     u8 *s = (u8 *)&v;
     u8 *d = (u8 *)&r;
@@ -584,6 +639,11 @@ static inline s32 CritterGrabPlayer(Critter *critter, CritterDamageDef *damage)
     if (critter->grabpidx >= 0) {
         return critter->grabpidx;
     }
+#ifdef PLATFORM_PC
+    if (net_boss_follows()) {
+        node = net_boss_grabs(critter);   /* the host's PC decides who is caught */
+    } else
+#endif
     node = CritterNodePlayerCollide((Critter *)((u8 *)critter), (struct CritterDamageDef *)((u8 *)damage), 0);
     if (node < 0) {
         return node;
@@ -724,7 +784,7 @@ static inline void CritterInitPlayerData(void)
 
     activePlayers = 0;
     player = players;
-    for (i = 0; i < 4; i++, player++) {
+    for (i = 0; i < MAX_PLAYERS; i++, player++) {
         if (player->state == 1) {
             activePlayers++;
         }
@@ -744,6 +804,9 @@ static inline void CritterKill(Critter *critter)
         return;
     }
     critter->state = 1;
+#ifdef PLATFORM_PC
+    if (critter->hdr->desc->etype != 4 || !coop_boss_xp(-1, 0.2f * critter->hdr->base_exp))
+#endif
     CritterAwardExp(
         -1, (f32)(0.2 *
                   (f64)critter->hdr->base_exp));
@@ -899,7 +962,7 @@ void CritterInit(void)
 void CritterInitHeader(void *header, void *mem)
 {
     CritterFileHeader *hdrp;
-    s32 *wad;
+    sptr *wad;
     s32 swapped;
     s32 i;
     CritterAddAnim *anim;
@@ -912,7 +975,7 @@ void CritterInitHeader(void *header, void *mem)
     swapped = 0;
     if (hdrp->initialized == 0) {
         wad = hdrp->wad;
-        swapped = MBSetupWad(wad, (s32)mem);
+        swapped = MBSetupWad(wad, (sptr)mem);
         hdrp->sfx = (CritterSfxRecord *)MBGetFromWad(wad,
                                          CRITTER_SFX_TAG("SFXX"),
                                          &hdrp->nsfx);
@@ -937,6 +1000,11 @@ void CritterInitHeader(void *header, void *mem)
         hdrp->addanim = (struct CritterAddAnim *)MBGetFromWad(wad,
                                               CritterWadTag("ADDA"),
                                               &hdrp->naddanim);
+#ifdef PC_PTR8
+        hdrp->critdesc = pc_native_get(hdrp->critdesc, hdrp->ncritdesc, sizeof(CritterDescriptor), 0x30, "40 p1 4");
+        hdrp->crittypes = pc_native_get(hdrp->crittypes, hdrp->ncrittypes, sizeof(CritterPackedType), 0x140, "288 p7 4");
+        hdrp->addanim = pc_native_get(hdrp->addanim, hdrp->naddanim, sizeof(CritterAddAnim), 0x30, "4 p2 36");
+#endif
         if (hdrp->crittypes == NULL) {
             /* lint-allow-next-line FM007: FatalErrorC status code, passed to the API verbatim */
             FatalErrorC("Critter Header has no types", 0x800000);
@@ -1063,7 +1131,9 @@ void CritterInitHeader(void *header, void *mem)
             desc->etype = CritterSwap16(desc->etype);
             desc->loaded = CritterSwap16(desc->loaded);
             desc->didcount = CritterSwap16(desc->didcount);
+#ifndef PC_PTR8
             *(u32 *)&desc->atreelist = CritterSwap32(*(u32 *)&desc->atreelist);
+#endif
         }
 
         for (i = 0; i < hdrp->ncrittypes; i++) {
@@ -1108,12 +1178,14 @@ void CritterInitHeader(void *header, void *mem)
             type->base_exp = CritterSwapF(type->base_exp);
             type->activedist = CritterSwapF(type->activedist);
             type->tgtdamage = CritterSwapF(type->tgtdamage);
+#ifndef PC_PTR8
             *(u32 *)&type->desc = CritterSwap32(*(u32 *)&type->desc);
             *(u32 *)&type->moves = CritterSwap32(*(u32 *)&type->moves);
             *(u32 *)&type->patterns = CritterSwap32(*(u32 *)&type->patterns);
             *(u32 *)&type->colnodes = CritterSwap32(*(u32 *)&type->colnodes);
             *(u32 *)&type->header = CritterSwap32(*(u32 *)&type->header);
             *(u32 *)&type->atreehdr = CritterSwap32(*(u32 *)&type->atreehdr);
+#endif
             type->vis.min = CritterSwapF(type->vis.min);
             type->vis.max = CritterSwapF(type->vis.max);
             type->vis.ang = CritterSwapF(type->vis.ang);
@@ -1138,8 +1210,10 @@ void CritterInitHeader(void *header, void *mem)
             CritterAddAnim *anim = &hdrp->addanim[i];
             anim->addtoidx = CritterSwap16(anim->addtoidx);
             anim->flags = CritterSwap16(anim->flags);
+#ifndef PC_PTR8
             *(u32 *)&anim->atreehdr = CritterSwap32(*(u32 *)&anim->atreehdr);
             *(u32 *)&anim->next = CritterSwap32(*(u32 *)&anim->next);
+#endif
             for (j = 0; j < 3; j++) {
                 anim->offset[j] =
                     CritterSwapF(anim->offset[j]);
@@ -1174,7 +1248,7 @@ void CritterInitHeader(void *header, void *mem)
 }
 
 
-void CritterInitSfx(CritterFileHeader *header, int fxidx, int list) {
+void CritterInitSfx(CritterFileHeader *header, int fxidx, sptr list) {
     char tbuf[0x20];
     CritterSfxRecord *e;
     int t;
@@ -1206,7 +1280,7 @@ void CritterInitSfx(CritterFileHeader *header, int fxidx, int list) {
                 e->sndidx = -1;
             }
         }
-        CritterInitSfx(header, e->nextfxidx, (int)list);
+        CritterInitSfx(header, e->nextfxidx, list);
     }
 }
 
@@ -1246,13 +1320,13 @@ static inline void CritterInitMove(CritterPackedType *def, CritterFileHeader *li
         {
             s32 idx = n->damageidx;
             CritterDamageDef *a;
-            s32 k = (s32)def->desc->atreelist;
+            sptr k = (sptr)def->desc->atreelist;
             if (idx >= 0) {
                 a = &list->damage[idx];
-                CritterInitSfx(list, a->fxidx, (int)k);
-                CritterInitSfx(list, a->loopfxidx, (int)k);
-                CritterInitSfx(list, a->endfxidx, (int)k);
-                CritterInitSfx(list, a->hitfxidx, (int)k);
+                CritterInitSfx(list, a->fxidx, k);
+                CritterInitSfx(list, a->loopfxidx, k);
+                CritterInitSfx(list, a->endfxidx, k);
+                CritterInitSfx(list, a->hitfxidx, k);
                 if (a->type == 6) {
                     SafeRockHide = 1;
                 }
@@ -1261,20 +1335,20 @@ static inline void CritterInitMove(CritterPackedType *def, CritterFileHeader *li
         {
             s32 idx = n->damageidx2;
             CritterDamageDef *a;
-            s32 k = (s32)def->desc->atreelist;
+            sptr k = (sptr)def->desc->atreelist;
             if (idx >= 0) {
                 a = &list->damage[idx];
-                CritterInitSfx(list, a->fxidx, (int)k);
-                CritterInitSfx(list, a->loopfxidx, (int)k);
-                CritterInitSfx(list, a->endfxidx, (int)k);
-                CritterInitSfx(list, a->hitfxidx, (int)k);
+                CritterInitSfx(list, a->fxidx, k);
+                CritterInitSfx(list, a->loopfxidx, k);
+                CritterInitSfx(list, a->endfxidx, k);
+                CritterInitSfx(list, a->hitfxidx, k);
                 if (a->type == 6) {
                     SafeRockHide = 1;
                 }
             }
         }
-        CritterInitSfx(list, n->movefx, (int)def->desc->atreelist);
-        CritterInitSfx(list, n->movefx2, (int)def->desc->atreelist);
+        CritterInitSfx(list, n->movefx, (sptr)def->desc->atreelist);
+        CritterInitSfx(list, n->movefx2, (sptr)def->desc->atreelist);
     }
 }
 
@@ -1311,8 +1385,8 @@ void CritterInitMoves(CritterPackedType *crittype) {
         CritterColDescriptor *p = &colnodes[i];
         p->nodeidx = CritterGetNodeIdxCopy(crittype->atreehdr, p->node);
     }
-    CritterInitSfx(list, crittype->hit1fxidx, (int)crittype->desc->atreelist);
-    CritterInitSfx(list, crittype->hit2fxidx, (int)crittype->desc->atreelist);
+    CritterInitSfx(list, crittype->hit1fxidx, (sptr)crittype->desc->atreelist);
+    CritterInitSfx(list, crittype->hit2fxidx, (sptr)crittype->desc->atreelist);
     crittype->moves = moves;
     crittype->colnodes = colnodes;
     crittype->patterns = &list->patterns[crittype->patternidx];
@@ -1386,7 +1460,7 @@ void CritterAllocType(void *header, void *crittype, s32 load)
             desc->model = LoadModel(tdesc, &desc->atreelist, 0, -1);
             desc->loaded = 2;
             if (desc->atreelist != NULL) {
-                InitTexMods((atreelist *)(s32)desc->atreelist, desc->model);
+                InitTexMods((atreelist *)(sptr)desc->atreelist, desc->model);
                 desc->loaded = 3;
             }
         } else {
@@ -1422,7 +1496,7 @@ void CritterLoadAllTypes(s32 load) {
         CritterFileHeader *p = (CritterFileHeader *)((u8 *)&CritterHeader[h]);
         if (p->initialized != 0) {
             for (j = 0; j < p->ncrittypes; j++) {
-                CritterAllocType(p, (u8 *)p->crittypes + j * 0x140, load);
+                CritterAllocType(p, (u8 *)p->crittypes + j * sizeof(CritterPackedType), load);
             }
         }
     }
@@ -1523,8 +1597,8 @@ s32 CritterLoadDone(s32 blocksize)
             if (*done != FINFO_IN_USE) {
                 *done = FINFO_FREE;
                 desc->loaded = 3;
-                SetupAtreeList((atreelist *)(s32)desc->atreelist, desc->model, -1);
-                InitTexMods((atreelist *)(s32)desc->atreelist, desc->model);
+                SetupAtreeList((atreelist *)(sptr)desc->atreelist, desc->model, -1);
+                InitTexMods((atreelist *)(sptr)desc->atreelist, desc->model);
                 result = 1;
             }
         } else {
@@ -1627,7 +1701,7 @@ void CritterInitColnodes(Critter *critter) {
     s32 n;
     CritterDamageDef *a;
     CritterFileHeader *list;
-    s32 k;
+    sptr k;
     s32 idx;
     f32 zero;
 
@@ -1665,13 +1739,13 @@ void CritterInitColnodes(Critter *critter) {
             e->maxdamage = e->colnode->maxdamage * critter->health;
             idx = e->colnode->destroyidx;
             list = critter->hdr->header;
-            k = (s32)critter->hdr->desc->atreelist;
+            k = (sptr)critter->hdr->desc->atreelist;
             if (idx >= 0) {
                 a = &list->damage[idx];
-                CritterInitSfx(list, a->fxidx, (int)k);
-                CritterInitSfx(list, a->loopfxidx, (int)k);
-                CritterInitSfx(list, a->endfxidx, (int)k);
-                CritterInitSfx(list, a->hitfxidx, (int)k);
+                CritterInitSfx(list, a->fxidx, k);
+                CritterInitSfx(list, a->loopfxidx, k);
+                CritterInitSfx(list, a->endfxidx, k);
+                CritterInitSfx(list, a->hitfxidx, k);
                 if (a->type == 6) {
                     SafeRockHide = 1;
                 }
@@ -1742,7 +1816,7 @@ void CritterUpdateSkinfx(Critter *critter)
              * textures (pb_objects.c's texchangeidx switch). */
             MBTreeSetAltTex(node->flashnode, -4, TextureWhite, 1);
             MBTreeSetAmbientAdd(node->flashnode, 0xFF, 1);
-            node->flashwhite--;
+            FLASH_COUNT(node->flashwhite);
         } else if (node->flashwhite == 0) {
             MBTreeSetAltTex(node->flashnode, -1, 0, 1);
             MBTreeSetAmbientAdd(node->flashnode, 0, 1);
@@ -1753,7 +1827,7 @@ void CritterUpdateSkinfx(Critter *critter)
     if (critter->flashwhite > 0) {
         MBTreeSetAltTex(critter->root, -4, TextureWhite, 1);
         MBTreeSetAmbientAdd(critter->root, 0xFF, 1);
-        critter->flashwhite--;
+        FLASH_COUNT(critter->flashwhite);
     } else if (critter->flashwhite == 0) {
         MBTreeSetAltTex(critter->root, -1, 0, 1);
         MBTreeSetAmbientAdd(critter->root, 0, 1);
@@ -1771,8 +1845,8 @@ void CritterUpdateSkinfx(Critter *critter)
         }
     }
     if (critter->addambient > 0) {
-        s32 ambient = critter->addambient;
-        critter->addambient -= 16;
+        s32 ambient = GLOW_VALUE(critter->addambient);
+        critter->addambient -= GLOW_FADE;
         if (critter->addambient < 0) {
             critter->addambient = 0;
             ambient = 0;
@@ -1859,8 +1933,11 @@ void CritterInitInst(Critter *critter, struct CritterHeader *crittype)
     critter->blindtime = 0;
     critter->maxfballtime = 0.0f;
     critter->moverad = 0.0f;
+#ifdef PLATFORM_PC
+    coop_critter_health(critter->index, critter->hdr->desc->etype == 4 ? 2 : 1);
+#endif
     critter->health = ((CritterPackedType *)h)->health * level_data->ene_health;
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         critter->playerDamage[i].received = 0.0f;
         critter->playerDamage[i].receivedTime = 0.0f;
         critter->playerDamage[i].dealt = 0.0f;
@@ -1876,7 +1953,7 @@ void CritterInitInst(Critter *critter, struct CritterHeader *crittype)
         memset(critter->patterntime, 0, ((CritterPackedType *)h)->npatterns * 4);
     }
     if ((s16)((CritterPackedType *)h)->ncolnodes > 0) {
-        memset(critter->colnodes, 0, ((CritterPackedType *)h)->ncolnodes * 92);
+        memset(critter->colnodes, 0, ((CritterPackedType *)h)->ncolnodes * sizeof(CritterHitNode));
     }
 }
 
@@ -1964,7 +2041,7 @@ void CritterInitGeo(Critter *critter, f32 (*initmat)[4], s32 subtype) {
         mbflags |= 0x800;
     }
     critter->atree.root = (anode *)AtreeInit(def->atreehdr, &critter->atree, 0, mbflags);
-    critter->root = (struct mbnode *)((s32)critter->atree.root->node);
+    critter->root = (struct mbnode *)((sptr)critter->atree.root->node);
     MBNodeSetParent(critter->atree.root->node, critter->mbnode);
     if (def->flags & 1) {
         id = critter->hdr->desc->model;
@@ -1999,7 +2076,7 @@ void CritterInitGeo(Critter *critter, f32 (*initmat)[4], s32 subtype) {
         critter->worldpos[1] += def->y_offset;
     }
     CopyMat4(critter->mtx[0], (void *)critter->mbnode);
-    UnparentMatrix((f32 *)critter->mbnode, (mbnode *)((s32)critter->mbnode->parent));
+    UnparentMatrix((f32 *)critter->mbnode, (mbnode *)((sptr)critter->mbnode->parent));
     CopyMat3(critter->mtx[0], critter->initmat[0]);
     critter->initpos[0] = critter->worldpos[0];
     critter->initpos[1] = critter->worldpos[1];
@@ -2011,7 +2088,7 @@ void CritterInitGeo(Critter *critter, f32 (*initmat)[4], s32 subtype) {
     critter->attn_pos[0] = critter->worldpos[0];
     critter->attn_pos[1] = critter->worldpos[1] + def->y_attn;
     critter->attn_pos[2] = critter->worldpos[2];
-    critter->movenode = (struct mbnode *)((s32)critter->root);
+    critter->movenode = (struct mbnode *)((sptr)critter->root);
     GetWorldMat(critter->movenode, critter->worldMoveMatrix, 0);
     if (critter->hdr->movecenter[1] < 999.0f) {
         critter->movecenter[0] = critter->hdr->movecenter[0];
@@ -2137,6 +2214,9 @@ Critter *CritterNewInst(s32 etype, s32 subtype, f32 (*initmat)[4]) {
         obj->waypoint = (struct LOOKOUT *)FindClosestWaypoint(1e+01f, obj->worldpos, 0);
         break;
     }
+#ifdef PLATFORM_PC
+    net_critter_made(obj);
+#endif
     return obj;
 }
 
@@ -2644,6 +2724,45 @@ s32 CritterDoDamageFX(Critter *critter, s32 dmgidx, s32 parent, f32 *loc)
     return result;
 }
 
+#ifdef PLATFORM_PC
+static CritterSfxRecord *pc_find_sfx(Critter *critter, const char *name)
+{
+    CritterFileHeader *header = critter->hdr->header;
+    s32 i;
+
+    for (i = 0; i < header->nsfx; i++) {
+        if (strncmp(header->sfx[i].fxdesc, name, sizeof header->sfx[i].fxdesc) == 0) {
+            return &header->sfx[i];
+        }
+    }
+    return NULL;
+}
+
+/* lava.c: the critter's own effect of this name, -1 none, and its sound */
+s32 pc_critter_effect(Critter *critter, const char *name, s32 *sound)
+{
+    CritterSfxRecord *sfx = pc_find_sfx(critter, name);
+
+    if (sfx != NULL && sound != NULL) {
+        *sound = sfx->sndidx;
+    }
+    return sfx != NULL ? sfx->sfxidx : -1;
+}
+
+/* ... and the fire that this effect of the critter draws behind it, on a running effect */
+void pc_critter_trail(Critter *critter, const char *name, s32 effect)
+{
+    CritterSfxRecord *sfx = pc_find_sfx(critter, name);
+
+    if (sfx != NULL && sfx->nextfxidx >= 0) {
+        sfx = &critter->hdr->header->sfx[sfx->nextfxidx];
+        if ((sfx->flags & 0x0F000000) != 0 && (sfx->flags & 0x4000) != 0) {
+            CritterDoParticle(critter, sfx, effect);
+        }
+    }
+}
+#endif
+
 /* Xbox CriterSfxNumFrames (0x15 bytes): frame count of effect `fx`, -1 if
  * none.  Inlined into CritterDoDamage. */
 static inline s32 CriterSfxNumFrames(s32 sfxidx)
@@ -2953,7 +3072,7 @@ static inline s32 CritterGetDmoveCopy(Critter *critter) {
     s32 idx;
 
     if (a >= 0 && (b = critter->patidx) >= 0 && b < 8) {
-        idx = (*(s16 (**)[0x28])((u8 *)critter->hdr + 0x128))[a][b + 0x11];
+        idx = (*(s16 (**)[0x28])((u8 *)critter->hdr + offsetof(CritterPackedType, patterns)))[a][b + 0x11];
         if (idx >= 0) {
             return idx;
         }
@@ -3016,6 +3135,11 @@ void CritterAnimate(Critter *critter) {
         res = 0;
         (critter)->atree.animinfo.starttime += SPF;
     } else {
+#ifdef PLATFORM_PC
+        if (trials_enemy_speed() > 1.0f) {
+            critter->atree.animinfo.starttime -= SPF * (trials_enemy_speed() - 1.0f);   /* its attacks too */
+        }
+#endif
         res = AnimateATree(&(critter)->atree, anim, mode);
     }
     if (cur != NULL && cur == next && ((CritterMove *)cur)->type == 0) {
@@ -3782,6 +3906,9 @@ s32 CritterTranslate(Critter *critter, CritterMove *move) {
 
     moverad = critter->hdr->moverad;
     trans = level_data->ene_speed * (mv->speed * SPF);
+#ifdef PLATFORM_PC
+    trans *= trials_enemy_speed();
+#endif
     if (moverad <= 0.0f) {
         return 0;
     }
@@ -4043,6 +4170,13 @@ s32 CritterBossAI(Critter *critter)
     CritterResolveMultipleTargets(critter);
     CritterProcessSafeRocks();
 
+#ifdef PLATFORM_PC
+    if (net_boss_follows()) {
+        if (critter->state == 0 && net_boss_awake()) {
+            CritterActivate(critter);
+        }
+    } else
+#endif
     if (critter->state == 0) {
         if ((f64)BossActivateTime == 0.0) {
             if ((critter->hdr->flags & 0x80) == 0) {
@@ -4067,6 +4201,9 @@ s32 CritterBossAI(Critter *critter)
 
     if ((AuxLevels & 0x80) != 0) {
         CritterGetNextMove(critter);
+#ifdef PLATFORM_PC
+    } else if (net_boss_moves(critter)) {   /* the host's PC decided */
+#endif
     } else {
         CritterMoveSetup(critter);
         CritterLookForCriticalMove(critter);
@@ -4142,6 +4279,14 @@ s32 CritterBossAI(Critter *critter)
         if (child->state == 1) {
             child->dmove = (s16)CritterFindMoveType(child, MOVE_DEATH, 1);
             CritterAnimate(child);
+#ifdef PLATFORM_PC
+        } else if (net_boss_follows() && critter->state != 1) {
+            if (child->dmove >= 0) {
+                CritterAnimate(child);
+            } else {
+                CritterCopyAnim(critter, child);
+            }
+#endif
         } else if ((move->type == 1 || critter->pattern >= 0) &&
                    (QuestItemState < 2 || QuestItemState > 3) &&
                    (child->move >= 0 || child->dmove >= 0)) {
@@ -4203,7 +4348,7 @@ s32 CritterBossAI(Critter *critter)
     switch (QuestItemState) {
     case 2:
     case 3:
-        critter->addambient = 0xFF;
+        critter->addambient = GLOW_FULL;
         break;
     }
 
@@ -4211,6 +4356,9 @@ s32 CritterBossAI(Critter *critter)
     CritterDoActions(critter, move, frame);
     CritterTranslate(critter, move);
     CritterRotate(critter, move);
+#ifdef PLATFORM_PC
+    net_boss_place(critter);
+#endif
     CritterLookAtPlayer(critter, (s32 *)move);
 
     for (child = critter->child; child != NULL; child = child->child) {
@@ -4369,6 +4517,11 @@ s32 CritterGolemAI(Critter *critter)
     critter->dmove = mt;
     critter->dpattern = mt;
     critter->dtgtpidx = mt;
+#ifdef PLATFORM_PC
+    if (net_critter_move(critter, &mt)) {   /* the host's PC decides */
+        critter->dmove = mt;
+    } else
+#endif
     CritterLookForCriticalMove(critter);
 
     if (trig_cam_active != 0) {
@@ -4409,6 +4562,9 @@ s32 CritterGolemAI(Critter *critter)
     switch (move->type) {
     case MOVE_DEATH:
         if (AnimDone(&critter->atree.animinfo)) {
+#ifdef PLATFORM_PC
+            if (!net_follows())   /* the host tells what it leaves */
+#endif
             CritterDropItem(critter);
             CritterDelInst(critter);
             return 0;
@@ -4432,6 +4588,9 @@ s32 CritterGolemAI(Critter *critter)
         if (!CritterTranslate(critter, move)) {
             CritterRotate(critter, move);
         }
+#ifdef PLATFORM_PC
+        net_critter_place(critter);
+#endif
         CritterLookAtPlayer(critter, (s32 *)move);
     }
 
@@ -4479,7 +4638,7 @@ void CritterUpdateCounters(Critter *critter)
     zero = 0.0;
     timeout = 15.0;
     clear = 0.0f;
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         current = critter->playerDamage[i].receivedTime;
         if ((f64)current > zero &&
             (f64)(Time - current) > timeout) {
@@ -4749,6 +4908,9 @@ s32 ProcessCritterList(void)
     s32 total;
 
     total = 0;
+#ifdef PLATFORM_PC
+    net_critters_frame();
+#endif
     CritterCounter++;
     CritterInitPlayerData();
 
@@ -4771,11 +4933,15 @@ static inline void CritterAwardExpCopy(s32 pidx, f32 exp) {
         end = pidx + 1;
     } else {
         i = 0;
-        end = 4;
+        end = MAX_PLAYERS;
     }
     for (p = (Player *)&players[i]; i < end; i++, p++) {
         if (p->state == 1) {
+#ifdef PLATFORM_PC
+            coop_add_xp(i, (s32)exp, 0, pidx >= 0);
+#else
             AddExp(i, (s32)exp, 0);
+#endif
         }
     }
 }
@@ -4810,6 +4976,9 @@ static inline void CritterKillCopy(Critter *critter) {
 
     if (critter->state != 1) {
         critter->state = 1;
+#ifdef PLATFORM_PC
+        if (critter->hdr->desc->etype != 4 || !coop_boss_xp(-1, 0.2f * critter->hdr->base_exp))
+#endif
         CritterAwardExp(-1, 0.2 * critter->hdr->base_exp);
         if (critter->parent == NULL) {
             for (p = critter->child; p != NULL; p = p->child) {
@@ -4826,6 +4995,50 @@ static inline void CritterKillCopy(Critter *critter) {
     }
 }
 
+#ifdef PLATFORM_PC
+/* online: it fell on the host's PC */
+void pc_critter_kill(Critter *critter) {
+    CritterKillCopy(critter);
+}
+
+/* online: a part of it is as damaged as on the host's PC; 1: broken */
+void pc_critter_node(Critter *critter, s32 idx, f32 part) {
+    CritterHitNode *e = &critter->colnodes[idx];
+    s32 id;
+
+    if (e->maxdamage <= 0.0f || e->damage >= e->maxdamage) {
+        return;
+    }
+    if (part < 1.0f) {
+        if (part * e->maxdamage > e->damage) {
+            e->damage = part * e->maxdamage;
+        }
+        return;
+    }
+    e->damage = e->maxdamage;
+    if (!(e->colnode->flags & 2)) {
+        return;
+    }
+    if (e->colnode->destroyidx >= 0) {
+        CritterDoDamageFX(critter, e->colnode->destroyidx, 0, e->position);
+    }
+    id = FindDamagedPartObject(critter, e);
+    if (e->mbnode != NULL) {
+        if (id >= 0) {
+            MBSetObject(e->mbnode, id);
+        }
+        CritterColnodeUpdateMovesCopy(critter, e->mbnode);
+        if ((e->colnode->flags & 4) && ((mbnode *)e->mbnode)->child != NULL) {
+            CritterRemoveColnodeSub(critter, ((mbnode *)e->mbnode)->child, 2);
+        }
+    }
+    if (e->dmgdbgnode != NULL) {
+        MBRemoveNode(e->dmgdbgnode, 1);
+        e->dmgdbgnode = NULL;
+    }
+}
+#endif
+
 s32 CritterDamage(Critter *critter, f32 amt, s32 pidx, u32 type, f32 *hitpos, f32 *damagedir, s32 audio) {
     s32 etype;
     CritterHitNode *e;
@@ -4841,6 +5054,26 @@ s32 CritterDamage(Critter *critter, f32 amt, s32 pidx, u32 type, f32 *hitpos, f3
     if (critter->state < 2) {
         return -1;
     }
+#ifdef PLATFORM_PC
+    {
+        s32 online = net_damage_critter(critter, amt, pidx, type, hitpos, damagedir, audio);
+        if (online != -2) {
+            if (online == 0 && amt > 0.0f && !(type & 0x01000000) && net_shows_hit(pidx)) {
+                f32 *at = hitpos != NULL ? hitpos : critter->attn_pos;
+                if (!(type & 0xF)) {
+                    CritterDoSfx(critter, audio == 2 && critter->hdr->hit2fxidx >= 0 ? critter->hdr->hit2fxidx : critter->hdr->hit1fxidx,
+                                 at, 0, -1);
+                } else {
+                    AddEnemyHitCol(at, critter->mtx[0], type, 0, critter->hdr->desc->etype, critter->hdr->hht);
+                }
+            }
+            return online;
+        }
+        if (pidx >= 0) {
+            amt *= trials_hero_damage();
+        }
+    }
+#endif
     item = &critter->hdr->moves[critter->move];
     if (item->type == 0x23) {
         type &= ~0x130;
@@ -4878,6 +5111,9 @@ s32 CritterDamage(Critter *critter, f32 amt, s32 pidx, u32 type, f32 *hitpos, f3
         if (etype == 4) {
             exp *= CritterNActivePlayers;
         }
+#ifdef PLATFORM_PC
+        if (etype != 4 || !coop_boss_xp(pidx, frac * critter->hdr->base_exp))
+#endif
         CritterAwardExpCopy(pidx, exp);
         critter->playerDamage[pidx].dealt += tamt;
         critter->playerDamage[pidx].dealtTime = Time;
@@ -4945,8 +5181,19 @@ s32 CritterDamage(Critter *critter, f32 amt, s32 pidx, u32 type, f32 *hitpos, f3
     if (hitpos == NULL) {
         hitpos = critter->attn_pos;
     }
+#ifdef PLATFORM_PC
+    if (pidx >= 0) {
+        rewards_steal(pidx, amt < critter->health ? amt : critter->health);
+    }
+#endif
     critter->health -= amt;
     if (critter->health <= 0.0) {
+#ifdef PLATFORM_PC
+        tm_big_gone(critter);
+        if (critter->parent == NULL && BossType < 0) {
+            trials_big_killed();
+        }
+#endif
         CritterKillCopy(critter);
         if (pidx >= 0) {
             players[pidx].save.stats[players[pidx].character].enemies_killed++;
@@ -4997,9 +5244,9 @@ s32 CritterDamage(Critter *critter, f32 amt, s32 pidx, u32 type, f32 *hitpos, f3
             AddEnemyHitCol(hitpos, critter->mtx[0], type, 0, etype, def->hht);
         }
         if (type & 0x100320) {
-            critter->flashwhite = 2;
+            critter->flashwhite = FLASH_FRAMES;
         } else if (critter->hitnodeidx >= 0) {
-            critter->colnodes[critter->hitnodeidx].flashwhite = 2;
+            critter->colnodes[critter->hitnodeidx].flashwhite = FLASH_FRAMES;
         }
     }
     if (critter->waypoint != NULL) {
@@ -5642,7 +5889,7 @@ void CritterInsertTarget(Critter *critter, CritterTargetInfo *tgt)
     while (insert < count) {
         if (testdist < critter->targets[insert].testdist) {
             for (shift = count; shift > insert; shift--) {
-                if (shift < 4) {
+                if (shift < MAX_PLAYERS) {
                     critter->targets[shift] = critter->targets[shift - 1];
                 }
             }
@@ -5651,10 +5898,10 @@ void CritterInsertTarget(Critter *critter, CritterTargetInfo *tgt)
         insert++;
     }
 
-    if (critter->ntargets < 4) {
+    if (critter->ntargets < MAX_PLAYERS) {
         critter->ntargets++;
     }
-    if (insert < 4) {
+    if (insert < MAX_PLAYERS) {
         critter->targets[insert] = *tgt;
     }
 }
@@ -5676,7 +5923,7 @@ void CritterGetTargetPlayers(Critter *critter)
         return;
     }
     player = players;
-    for (i = 0; i < 4; i++, player++) {
+    for (i = 0; i < MAX_PLAYERS; i++, player++) {
         if (player->state != 1) {
             continue;
         }
@@ -5785,7 +6032,7 @@ void CritterGetSingleTargetPlayer(Critter *critter)
         return;
     }
     player = players;
-    for (i = 0; i < 4; i++, player++) {
+    for (i = 0; i < MAX_PLAYERS; i++, player++) {
         if (player->state != 1 || (player->flags & 4) != 0) {
             continue;
         }
@@ -5956,6 +6203,17 @@ void CritterDamagedPlayer(s32 pidx, s32 id, f32 amount)
 }
 
 
+#ifdef PLATFORM_PC
+/* the random portal's Vampires: a hit on a hero heals the golems and gargoyles too, a twentieth of their health */
+static void pc_big_bite(Critter *critter, s32 num) {
+    f32 full = critter->hdr->health * level_data->ene_health;
+    tm_big_hit(critter, num);
+    if (!trials_on(TR_VAMPIRES) || net_guest() || critter->health <= 0.0f || critter->health >= full) {
+        return;
+    }
+    critter->health = critter->health + 0.05f * full > full ? full : critter->health + 0.05f * full;
+}
+#endif
 s32 CritterDamagePlayer(s32 *pp, Critter *critter, CritterDamageDef *damage, s32 dtype, f32 *damagedir, f32 hittime, s32 dohitfx) {
     s32 flags = (s32)damage->dmgtype | dtype;
     s32 idx = *pp;
@@ -5964,7 +6222,7 @@ s32 CritterDamagePlayer(s32 *pp, Critter *critter, CritterDamageDef *damage, s32
     Player *p;
 
     if (dohitfx != 0 && damage->hitfxidx >= 0) {
-        CritterDoSfx(critter, damage->hitfxidx, (f32 *)(pp + 0x11), 0, -1);
+        CritterDoSfx(critter, damage->hitfxidx, ((Player *)pp)->pos, 0, -1);
         flags |= 0x01000000;
     }
     if (critter->hdr->desc->etype != 4 && EnemyShrink < 1.0) {
@@ -5976,6 +6234,9 @@ s32 CritterDamagePlayer(s32 *pp, Critter *critter, CritterDamageDef *damage, s32
     p->fxhittime = 0.25 + Time;
     critter->playerDamage[idx].received += vol;
     critter->playerDamage[idx].receivedTime = Time;
+#ifdef PLATFORM_PC
+    pc_big_bite(critter, idx);
+#endif
     return hit;
 }
 
@@ -5989,7 +6250,7 @@ static inline s32 CritterDamagePlayerCopy(s32 *pp, Critter *critter, CritterDama
     Player *p;
 
     if (dohitfx != 0 && damage->hitfxidx >= 0) {
-        CritterDoSfx(critter, damage->hitfxidx, (f32 *)(pp + 0x11), 0, -1);
+        CritterDoSfx(critter, damage->hitfxidx, ((Player *)pp)->pos, 0, -1);
         flags |= 0x01000000;
     }
     if (critter->hdr->desc->etype != 4 && EnemyShrink < 1.0) {
@@ -6001,6 +6262,9 @@ static inline s32 CritterDamagePlayerCopy(s32 *pp, Critter *critter, CritterDama
     p->fxhittime = 0.25 + Time;
     critter->playerDamage[idx].received += vol;
     critter->playerDamage[idx].receivedTime = Time;
+#ifdef PLATFORM_PC
+    pc_big_bite(critter, idx);
+#endif
     return hit;
 }
 
@@ -6016,12 +6280,16 @@ void CritterAwardExp(int who, f32 amount)
         end = who + 1;
     } else {
         who = 0;
-        end = 4;
+        end = MAX_PLAYERS;
     }
     player = &players[who];
     for (; who < end; who++, player++) {
         if (player->state == 1) {
+#ifdef PLATFORM_PC
+            coop_add_xp(who, (s32)amount, 0, 0); /* everyone gets the same already */
+#else
             AddExp(who, (s32)amount, 0);
+#endif
         }
     }
 }
@@ -6067,7 +6335,7 @@ s32 CritterNodePlayerCollide(Critter *critter, struct CritterDamageDef *damage,
     start[1] = critter->moveOrigin[1] + transformed[1];
     start[2] = critter->moveOrigin[2] + transformed[2];
 
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         player = &players[i];
         if (player->state != 1 || player_can_be_damaged(player) == 0) {
             continue;
@@ -6152,7 +6420,7 @@ void CritterFirePlayerCollide(Critter *c, struct CritterDamageDef *damage)
     end[1] = delta[1] * maxDistance + start[1];
     end[2] = delta[2] * maxDistance + start[2];
 
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         player = &players[i];
         if (player->state != 1 || Time < player->fxhittime) {
             continue;
@@ -6660,7 +6928,7 @@ s32 CritterCollidePlayers(Critter *critter, f32 *dpos, s32 hit) {
     ncol = 0;
     npos[1] = self[1] + dpos[1];
     npos[2] = self[2] + dpos[2];
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         p = (Player *)((u8 *)&players[i]);
         if ((p->state == 1 || p->state == 4) && !(p->hud_flags & 0x20)) {
             rad = critrad + p->col_radius;
@@ -6875,3 +7143,454 @@ s32 CritterCollideEnemies(Critter *critter, f32 *dpos, s32 hit) {
     return 0;
 }
 
+
+#ifdef PLATFORM_PC
+/* ---- aiming at a boss with the pointer or the right stick ----
+ * The pointer used to be read as a spot on the floor (controls.c). On a tall boss that spot lies far behind it, so the throw went
+ * past, and its height was that of whatever part the game liked best. Now the pointer picks the part of the boss it is on; the
+ * hero turns to that part, a close attack goes to a part in reach, and a throw flies to the height of the part. Only bosses:
+ * at everybody else the pointer aims as before. */
+#include "code/mb/mb_camera.h"
+#include "code/mb/mb_window.h"
+int host_frame_number(void);
+
+#define PC_AIM_LIMB 2.5f     /* a boss is about this thick round its joints */
+#define PC_AIM_STEEP 1.7f    /* a throw climbs no steeper than this, about 60 degrees */
+#define PC_AIM_TIME 2.7f     /* seconds; a thrown weapon is gone after 3 */
+
+typedef struct PcBossPart {
+    s16 crit;    /* CritterInsts index, -1: none */
+    s16 node;    /* its colnodes index, -1: the body */
+    s32 frame;   /* the frame it was picked in */
+} PcBossPart;
+
+static PcBossPart pc_boss_aim[MAX_PLAYERS];     /* the part the pointer is on */
+static PcBossPart pc_boss_reach[MAX_PLAYERS];   /* the part a close attack goes to */
+s32 pc_boss_throwing;                           /* pmotion.c: the shot being started is a hero's own throw */
+
+static f32 pc_boss_vel[3];   /* how the boss walks, evened out over a fifth of a second */
+static f32 pc_boss_sway[16][17][3];   /* where each part (the last: the body) mostly is, from the boss's own place, over two thirds of a second */
+
+static s32 pc_boss_crit(const Critter *c);
+static s32 pc_boss_live(const Critter *c, s32 i);
+
+static void pc_boss_watch(void) {
+    static f32 last[3];
+    static s32 frame;
+    static const Critter *who;
+    const Critter *c = BossCritInst;
+    s32 now = host_frame_number(), i, j, k, known;
+    f32 v[3], ease;
+    if (c == NULL || SPF <= 0.0001f || (who == c && frame == now)) {
+        return;
+    }
+    known = who == c && now - frame == 1;
+    ease = 1.0f - __builtin_expf(-5.0f * SPF);
+    for (k = 0; k < 3; k++) {
+        v[k] = known ? (c->coll_pos[k] - last[k]) / SPF : 0.0f;
+        last[k] = c->coll_pos[k];
+    }
+    if (v[0] * v[0] + v[2] * v[2] > 40.0f * 40.0f) {   /* put somewhere else, not walking */
+        v[0] = v[2] = 0.0f;
+    }
+    for (k = 0; k < 3; k++) {
+        pc_boss_vel[k] = known ? pc_boss_vel[k] + ease * (v[k] - pc_boss_vel[k]) : 0.0f;
+    }
+    ease = known ? 1.0f - __builtin_expf(-1.5f * SPF) : 1.0f;
+    for (i = 0; i < NumCritterInsts && i < 16; i++) {
+        const Critter *q = &CritterInsts[i];
+        for (j = 0; pc_boss_crit(q) && j < 17; j++) {
+            const f32 *at = j == 16 ? q->coll_pos : q->colnodes[j].position;
+            if (j == 16 || pc_boss_live(q, j)) {
+                for (k = 0; k < 3; k++) {
+                    pc_boss_sway[i][j][k] += ease * (at[k] - c->coll_pos[k] - pc_boss_sway[i][j][k]);
+                }
+            }
+        }
+    }
+    who = c;
+    frame = now;
+}
+
+static s32 pc_boss_crit(const Critter *c) {
+    return c->hdr != NULL && c->state >= 2 && c->health > 0.0f && c->hdr->desc != NULL && c->hdr->desc->etype == 4;
+}
+
+/* a part that can be hit; those broken off already are no aim, nor are the ones the game keeps for its own use */
+static s32 pc_boss_live(const Critter *c, s32 i) {
+    const CritterHitNode *n = &c->colnodes[i];
+    return (c->hdr->flags & 2) != 0 && i < c->hdr->ncolnodes && n->colnode != NULL && n->mbnode != NULL && n->damage < n->maxdamage &&
+           n->colnode->rad >= 0.5f;
+}
+
+/* the next part to look at, from *crit, *node = 0, -2 on; a critter with no live part of its own is aimed at by its body */
+static s32 pc_boss_next(s32 *crit, s32 *node, const f32 **at, f32 *rad) {
+    for (; *crit < NumCritterInsts; (*crit)++, *node = -2) {
+        const Critter *c = &CritterInsts[*crit];
+        s32 i;
+        if (!pc_boss_crit(c) || *node == -1) {
+            continue;
+        }
+        for (i = *node < 0 ? 0 : *node + 1; i < c->hdr->ncolnodes && i < 16; i++) {
+            if (pc_boss_live(c, i)) {
+                *node = i;
+                *at = c->colnodes[i].position;
+                *rad = c->colnodes[i].colnode->rad;
+                return 1;
+            }
+        }
+        if (*node == -2 && c->parent == NULL) {
+            *node = -1;
+            *at = c->coll_pos;
+            *rad = c->hdr->rad;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static s32 pc_boss_spot(const PcBossPart *p, const f32 **at, f32 *rad) {
+    const Critter *c;
+    s32 age = host_frame_number() - p->frame;
+    if (p->crit < 0 || p->crit >= NumCritterInsts || age < 0 || age > 1) {
+        return 0;
+    }
+    c = &CritterInsts[p->crit];
+    if (!pc_boss_crit(c) || (p->node >= 0 && !pc_boss_live(c, p->node))) {
+        return 0;
+    }
+    *at = p->node < 0 ? c->coll_pos : c->colnodes[p->node].position;
+    *rad = p->node < 0 ? c->hdr->rad : c->colnodes[p->node].colnode->rad;
+    return 1;
+}
+
+void pc_boss_aim_off(s32 n) {
+    pc_boss_aim[n].crit = pc_boss_reach[n].crit = -1;
+}
+
+/* where a point of the world is from the pointer, in the world's own units at the point's distance: works in every picture shape */
+static s32 pc_aim_offset(const f32 *at, f32 px, f32 py, f32 *dx, f32 *dy, f32 *depth) {
+    const f32 *m = MboxWinPtr->worldcammat.mat, *eye = MboxWinPtr->worldcammat.pos;
+    f32 w[4], s0[4], s1[4], s2[4], a, b;
+    *depth = (at[0] - eye[0]) * m[8] + (at[1] - eye[1]) * m[9] + (at[2] - eye[2]) * m[10];
+    if (*depth < 2.0f) {
+        return 0;
+    }
+    w[3] = 1.0f;
+    w[0] = at[0]; w[1] = at[1]; w[2] = at[2];
+    MBWorldToScreen(s0, w);
+    w[0] = at[0] + m[0]; w[1] = at[1] + m[1]; w[2] = at[2] + m[2];
+    MBWorldToScreen(s1, w);
+    w[0] = at[0] + m[4]; w[1] = at[1] + m[5]; w[2] = at[2] + m[6];
+    MBWorldToScreen(s2, w);
+    a = s1[0] - s0[0];
+    b = s2[1] - s0[1];
+    if (a * a < 1e-6f || b * b < 1e-6f) {
+        return 0;
+    }
+    *dx = (px - s0[0]) / a;
+    *dy = (py - s0[1]) / b;
+    return 1;
+}
+
+/* the boss's own joints, and the limbs between them: they cover wings, tails and necks no part of the boss's hit places covers */
+static s32 pc_boss_limbs(const Critter *c, f32 px, f32 py) {
+    f32 mat[16], ax, ay, bx, by, t, len, depth;
+    s32 i;
+    if (c->atree.firstanode == NULL) {
+        return 0;
+    }
+    for (i = 0; i < c->atree.nanodes; i++) {
+        const anode *a = &c->atree.firstanode[i];
+        if (a->node == NULL) {
+            continue;
+        }
+        GetWorldMat(a->node, mat, NULL);
+        if (__builtin_fabsf(mat[12] - c->coll_pos[0]) > 40.0f || __builtin_fabsf(mat[14] - c->coll_pos[2]) > 40.0f ||
+            !pc_aim_offset(&mat[12], px, py, &ax, &ay, &depth)) {
+            continue;
+        }
+        if (ax * ax + ay * ay < PC_AIM_LIMB * PC_AIM_LIMB) {
+            return 1;
+        }
+        if (a->parent == NULL || a->parent->node == NULL) {
+            continue;
+        }
+        GetWorldMat(a->parent->node, mat, NULL);
+        if (!pc_aim_offset(&mat[12], px, py, &bx, &by, &depth)) {
+            continue;
+        }
+        bx -= ax;
+        by -= ay;
+        len = bx * bx + by * by;
+        if (len < 0.01f || len > 15.0f * 15.0f) {
+            continue;
+        }
+        t = -(ax * bx + ay * by) / len;
+        if (t > 0.0f && t < 1.0f && (ax + t * bx) * (ax + t * bx) + (ay + t * by) * (ay + t * by) < PC_AIM_LIMB * PC_AIM_LIMB) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static s32 pc_boss_climbs(const f32 *from, const f32 *at) {
+    f32 dx = at[0] - from[0], dz = at[2] - from[2], d = __builtin_sqrtf(dx * dx + dz * dz) - 2.0f;
+    return __builtin_fabsf(at[1] - from[1]) <= PC_AIM_STEEP * (d > 0.5f ? d : 0.5f);
+}
+
+/* The pointer (in MBWorldToScreen's measure) of hero n: is it on a boss? Then u, v is the way to the part it is on, or to the
+ * nearest one that can be hit. An ordinary enemy in front of the boss keeps the aim. */
+s32 pc_boss_aim_at(s32 n, const Player *p, f32 px, f32 py, f32 *u, f32 *v) {
+    s32 crit = 0, node = -2, i, touched = 0;
+    s32 best_crit = -1, best_node = -1;
+    f32 best = 1e9f, best_depth = 1e9f, rad, dx, dy, depth;
+    const f32 *at;
+    if (BossCritInst == NULL || BossType < 0) {
+        return 0;
+    }
+    pc_boss_watch();
+    while (pc_boss_next(&crit, &node, &at, &rad)) {
+        f32 q;
+        if (!pc_aim_offset(at, px, py, &dx, &dy, &depth)) {
+            continue;
+        }
+        q = __builtin_sqrtf(dx * dx + dy * dy) / rad;
+        touched |= q < 1.0f;
+        if (!pc_boss_climbs(p->effectpos, at)) {
+            q += 100.0f;   /* too high above the hero for a throw: a lower part, if there is one */
+        }
+        if (q < best) {
+            best = q;
+            best_depth = depth;
+            best_crit = crit;
+            best_node = node;
+        }
+    }
+    if (best_crit < 0) {
+        return 0;
+    }
+    for (i = 0; !touched && i < NumCritterInsts; i++) {
+        touched = pc_boss_crit(&CritterInsts[i]) && pc_boss_limbs(&CritterInsts[i], px, py);
+    }
+    if (!touched) {
+        return 0;
+    }
+    for (i = 0; i < NumEnemies; i++) {
+        const Enemy *en = &enemies[i];
+        if ((en->state == 1 || en->state == 6) && en->objgrp.node != NULL && en->type != E_IT &&
+            pc_aim_offset(en->objgrp.coll_pos, px, py, &dx, &dy, &depth) && depth < best_depth &&
+            __builtin_fabsf(dx) < en->rad + 0.5f && __builtin_fabsf(dy) < en->hht + 0.5f) {
+            return 0;
+        }
+    }
+    pc_boss_aim[n].crit = (s16)best_crit;
+    pc_boss_aim[n].node = (s16)best_node;
+    pc_boss_aim[n].frame = host_frame_number();
+    if (!pc_boss_spot(&pc_boss_aim[n], &at, &rad)) {
+        return 0;
+    }
+    dx = at[0] - p->pos[0];
+    dy = at[2] - p->pos[2];
+    if (dx * dx + dy * dy > 0.25f) {
+        *u = dx;
+        *v = dy;
+    }
+    return 1;
+}
+
+/* A part of a boss within `reach` of the hero, for a close attack: within 75 degrees of the aim, or 100 with the pointer on the
+ * boss. Nearer than `reach` it becomes the attack's aim, and u, v the way to it. */
+s32 pc_boss_aim_close(s32 n, const Player *p, f32 *reach, f32 *u, f32 *v) {
+    const f32 *at;
+    f32 rad, len = __builtin_sqrtf(*u * *u + *v * *v), most, best = *reach, bu = 0.0f, bv = 0.0f;
+    s32 crit = 0, node = -2, on = pc_boss_spot(&pc_boss_aim[n], &at, &rad), found = 0;
+    if (BossCritInst == NULL || BossType < 0 || len < 0.001f) {
+        return 0;
+    }
+    most = on ? -0.17f : 0.26f;
+    if (on && best < 1.0f + p->col_radius) {
+        best = 1.0f + p->col_radius;   /* an ordinary enemy is nearer, but the pointer is on the boss */
+    }
+    while (pc_boss_next(&crit, &node, &at, &rad)) {
+        f32 dx = at[0] - p->effectpos[0], dy = at[1] - p->effectpos[1], dz = at[2] - p->effectpos[2];
+        f32 level = __builtin_sqrtf(dx * dx + dz * dz), d = __builtin_sqrtf(dx * dx + dy * dy + dz * dz) - rad;
+        if (d < best && (level < 0.5f || dx * *u + dz * *v > most * level * len)) {
+            best = d;
+            pc_boss_reach[n].crit = (s16)crit;
+            pc_boss_reach[n].node = (s16)node;
+            pc_boss_reach[n].frame = host_frame_number();
+            bu = level < 0.5f ? *u : dx;
+            bv = level < 0.5f ? *v : dz;
+            found = 1;
+        }
+    }
+    if (found) {
+        *reach = best;
+        *u = bu;
+        *v = bv;
+    }
+    return found;
+}
+
+/* pmotion.c, after PlayerGetTarget: the part the close attack goes to takes the place of the one the game likes best, which may be
+ * a head far above. `hit`: the blow lands now. Returns where the part is, or NULL */
+const f32 *pc_boss_swing(const Player *p, const f32 *from, f32 *attdir, f32 *attdist, s32 *enemyidx, s32 hit) {
+    const PcBossPart *part = &pc_boss_reach[p->index];
+    const f32 *at;
+    f32 rad, d[4], dist;
+    if (BossCritInst == NULL || !pc_boss_spot(part, &at, &rad)) {
+        return NULL;
+    }
+    d[0] = at[0] - from[0];
+    d[1] = at[1] - from[1];
+    d[2] = at[2] - from[2];
+    dist = NormalVector(d) - rad;
+    if (dist > 3.0f + p->col_radius) {
+        return NULL;
+    }
+    *attdist = dist;
+    *enemyidx = part->crit | 0x10000;
+    attdir[0] = d[0];
+    attdir[1] = d[1];
+    attdir[2] = d[2];
+    if (hit) {
+        CritterInsts[part->crit].hitnodeidx = part->node;
+    }
+    return at;
+}
+
+/* where hero n's pointer is on a boss (the pet's shots), or NULL */
+const f32 *pc_boss_aim_spot(s32 n) {
+    const f32 *at;
+    f32 rad;
+    return BossCritInst != NULL && pc_boss_spot(&pc_boss_aim[n], &at, &rad) ? at : NULL;
+}
+
+/* where the boss's part will mostly be after t seconds of flight. Heads, wings and arms swing back and forth: the longer the
+ * flight, the more it goes to where the part mostly is */
+static void pc_boss_ahead(const PcBossPart *part, const f32 *at, f32 t, f32 *to) {
+    s32 k;
+    t = t > 0.9f ? 0.9f : t;
+    for (k = 0; k < 3; k++) {
+        f32 mostly = BossCritInst->coll_pos[k] + pc_boss_sway[part->crit & 15][part->node < 0 ? 16 : part->node & 15][k];
+        to[k] = at[k] + (mostly - at[k]) * t + (k == 1 ? 0.0f : pc_boss_vel[k] * (t < 0.3f ? t : 0.3f));
+    }
+}
+
+/* does nothing solid stop a throw on its way there? (the last bit of the way is the part itself) */
+static s32 pc_boss_open(const f32 *from, const f32 *to, f32 rad, f32 speed, f32 weight, f32 shot) {
+    f32 dx = to[0] - from[0], dz = to[2] - from[2], d = __builtin_sqrtf(dx * dx + dz * dz), t = d / speed, end, a[3], b[3];
+    s32 i;
+    if (d < 1.0f) {
+        return 1;
+    }
+    end = 1.0f - (rad + shot) / d;
+    a[0] = from[0];
+    a[1] = from[1];
+    a[2] = from[2];
+    for (i = 1; i <= 6 && end > 0.0f; i++) {
+        f32 s = end * (f32)i / 6.0f;
+        b[0] = from[0] + dx * s;
+        b[1] = from[1] + (to[1] - from[1]) * s + 0.5f * weight * t * t * s * (1.0f - s);
+        b[2] = from[2] + dz * s;
+        if (WeaponWallCollide(0.5f * shot, a, b, NULL) != NULL) {
+            return 0;
+        }
+        a[0] = b[0];
+        a[1] = b[1];
+        a[2] = b[2];
+    }
+    return 1;
+}
+
+/* A hero's throw while aiming with the pointer or the right stick (combat.c). At the part the pointer is on, a little ahead of a
+ * boss that walks; else, when the throw would pass above or below every part in its way, at the height of the one it passes
+ * best. dir: its level part has length 1, the shot falls by weight */
+void pc_boss_throw(s32 n, const f32 *from, f32 *dir, f32 speed, f32 weight, f32 shot) {
+    const f32 *at;
+    f32 rad, to[3], dx, dz, d, t, level;
+    if (!pc_boss_throwing || BossCritInst == NULL || BossType < 0 || speed < 1.0f) {
+        return;
+    }
+    level = __builtin_sqrtf(dir[0] * dir[0] + dir[2] * dir[2]);
+    if (level < 0.01f) {
+        return;
+    }
+    if (pc_boss_spot(&pc_boss_aim[n], &at, &rad)) {
+        dx = at[0] - from[0];
+        dz = at[2] - from[2];
+        d = __builtin_sqrtf(dx * dx + dz * dz);
+        if (d < 1.0f || dx * dir[0] + dz * dir[2] < 0.7f * d * level) {   /* the hero has not turned there */
+            return;
+        }
+        pc_boss_ahead(&pc_boss_aim[n], at, d / speed, to);
+        if (!pc_boss_open(from, to, rad, speed, weight, shot)) {   /* a rock in the way: the nearest part that is not behind it */
+            PcBossPart part;
+            s32 crit = 0, node = -2;
+            f32 best = 15.0f, aim[3], other[3], q;
+            aim[0] = to[0];
+            aim[1] = to[1];
+            aim[2] = to[2];
+            while (pc_boss_next(&crit, &node, &at, &rad)) {
+                dx = at[0] - from[0];
+                dz = at[2] - from[2];
+                d = __builtin_sqrtf(dx * dx + dz * dz);
+                if (d < 1.0f || dx * dir[0] + dz * dir[2] < 0.7f * d * level || !pc_boss_climbs(from, at)) {
+                    continue;
+                }
+                part.crit = (s16)crit;
+                part.node = (s16)node;
+                pc_boss_ahead(&part, at, d / speed, other);
+                q = __builtin_sqrtf((other[0] - aim[0]) * (other[0] - aim[0]) + (other[1] - aim[1]) * (other[1] - aim[1]) +
+                                    (other[2] - aim[2]) * (other[2] - aim[2]));
+                if (q < best && pc_boss_open(from, other, rad, speed, weight, shot)) {
+                    best = q;
+                    to[0] = other[0];
+                    to[1] = other[1];
+                    to[2] = other[2];
+                }
+            }
+        }
+    } else {
+        s32 crit = 0, node = -2, found = 0;
+        f32 best = 1.0f;
+        while (pc_boss_next(&crit, &node, &at, &rad)) {
+            f32 along, side, high;
+            dx = at[0] - from[0];
+            dz = at[2] - from[2];
+            along = (dx * dir[0] + dz * dir[2]) / level;
+            side = __builtin_fabsf(dx * dir[2] - dz * dir[0]) / level;
+            if (along < 1.0f || side > rad + 0.5f * shot) {
+                continue;
+            }
+            t = along / (speed * level);
+            high = from[1] + dir[1] * speed * t - 0.5f * weight * t * t - at[1];
+            if (__builtin_fabsf(high) < 0.8f * (rad + shot)) {
+                return;   /* it hits as it is */
+            }
+            side /= rad + shot;
+            if (side < best && pc_boss_climbs(from, at)) {
+                best = side;
+                to[0] = from[0] + dir[0] / level * along;
+                to[1] = at[1];
+                to[2] = from[2] + dir[2] / level * along;
+                found = 1;
+            }
+        }
+        if (!found) {
+            return;
+        }
+    }
+    dx = to[0] - from[0];
+    dz = to[2] - from[2];
+    d = __builtin_sqrtf(dx * dx + dz * dz);
+    t = d / speed;
+    if (d < 1.0f || t > PC_AIM_TIME) {
+        return;
+    }
+    dir[0] = dx / d;
+    dir[1] = (to[1] - from[1]) / d + 0.5f * weight * t / speed;
+    dir[2] = dz / d;
+}
+#endif

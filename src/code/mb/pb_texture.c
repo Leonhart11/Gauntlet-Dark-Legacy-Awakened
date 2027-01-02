@@ -21,6 +21,9 @@ typedef struct PbTextureObject {
     s8 paletteRegion;
     u8 _pad2E[2];
 } PbTextureObject;
+#ifdef PC_PTR8
+const size_t pc_texture_object_size = sizeof(PbTextureObject);   /* for mb_model.c */
+#endif
 
 /* View of PBGLOBAL_MODEL (code/mb/pb_model.h) in 16-byte steps from its base:
  * entry [i] is the word before info[i] (count, or info[i - 1].unready), then
@@ -99,6 +102,9 @@ u64 sTlutRegionsUsed;
  * tex_page_addr/tex_page_start declarations (see there) would otherwise move
  * the two u32[2] arrays from .sbss to .bss. */
 #include "code/mb/pb_texture.h"
+#ifdef PLATFORM_PC
+#include "../../../port/host/recolor.h"
+#endif
 
 /* ---- bss ---- */
 static u8 sTlutCounts[0x30];
@@ -134,10 +140,14 @@ void sSetTexture(s32 TexIndex, s32 Stage) {
     if (idx != -1) {
         owner = *(MODELHEADER **)&tbl->info[e->model].header;
         obj = (u8 *)owner->texinfo;
-        obj += idx * 0x30;
+        obj += idx * (s32)sizeof(PbTextureObject);
         pbLoadTex(TexIndex);
         /* The map id is cut to a byte (clrlwi), as a u8 parameter would; a (u8) cast
          * computes it before the first argument instead of after. */
+#ifdef PLATFORM_PC
+        if (!(recolor_node != 0 && (Stage & 0xFF) == 0 && recolor_bind(TexIndex, recolor_node, 0)) &&   /* a portal of the port's own */
+            !recolor_hero_bind(TexIndex, Stage & 0xFF))   /* a hero's own magic in the hero's color */
+#endif
         GXLoadTexObj((GXTexObj *)obj, Stage & 0xFF);
         sCurrentWidth = e->width;
         sCurrentHeight = e->height;
@@ -250,7 +260,11 @@ void pbSetupTextures(s32 id) {
     u8 unused[16];
 
     lookup = texfmt; /* [10 + type]: GX format, [15 + type]: palette bytes before the pixels, [20 + subtype]: format of unpaletted types */
+    #ifdef PC_PTR8
+    desc = pbg->model_p->info[id].header;
+#else
     desc = ((TEXDESCENT *)pbg->model_p)[id].header;
+#endif
     texObjs = desc->texinfo;
     for (i = 0; (u32)i < desc->romtex_cnt; i++) {
         obj = &texObjs[i];
@@ -402,7 +416,7 @@ void pbSetupTexture(s32 model) {
     s8 id;
     MODELHEADER *obj;
     MBRomTexture *e;
-    s32 add;
+    sptr add;
     u32 i;
 
     slot = &pbg->model_p->info[model];
@@ -410,7 +424,7 @@ void pbSetupTexture(s32 model) {
     if (slot->unready > 7) {
         return;
     }
-    add = (s32)obj->tex_start;
+    add = (sptr)obj->tex_start;
     id = model;
     for (i = 0; i < obj->romtex_cnt; i++) {
         off = i * sizeof(MBRomTexture);
@@ -421,7 +435,7 @@ void pbSetupTexture(s32 model) {
             e->flags |= 0x100;
             e->data = 0;
         } else {
-            e->data = (void *)(add + (s32)e->data);
+            e->data = (void *)(add + (sptr)e->data);
         }
     }
     pbSetupTextures(model);
@@ -478,11 +492,16 @@ void pbLoadPalettes(void) {
     if (sSpecialTlutState == 0) {
         sSpecialTlut16 = AllocMem32(0x20);
         sSpecialTlut256 = AllocMem32(0x200);
+#ifdef PLATFORM_PC /* the texture unit reads palettes big-endian, as the GameCube stores them */
+#define TLUT_ENTRY(v) (u16)((((v) & 0xFF) << 8) | (((v) >> 8) & 0xFF))
+#else
+#define TLUT_ENTRY(v) (v)
+#endif
         for (i = 0; i < 0x10; i++) {
-            sSpecialTlut16[i] = (i << 11) | 0xFFF;
+            sSpecialTlut16[i] = TLUT_ENTRY((i << 11) | 0xFFF);
         }
         for (i = 0; i < 0x100; i++) {
-            sSpecialTlut256[i] = (i << 7) | 0xFFF;
+            sSpecialTlut256[i] = TLUT_ENTRY((i << 7) | 0xFFF);
         }
         sTlutSpecial[1].handle = -1;
         sTlutSpecial[0].handle = -1;

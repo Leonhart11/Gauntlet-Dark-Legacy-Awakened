@@ -13,6 +13,10 @@
 #include "code/game/atree.h"
 #include "game/libc.h"
 
+#ifndef offsetof
+#define offsetof(type, memb) ((u32) & ((type*)0)->memb)
+#endif
+
 f32 AnimTimeScale; /* Xbox ANIM.OBJ */
 s32 InitAnim(f32 transtime, animinfo* info, s32 seq, s32 transframe, s32 active);
 s32 CalcAnimInfo(animinfo* info);
@@ -52,6 +56,9 @@ void InitAnimInfo(animinfo* info, u8 flags)
  * addresses in `newheader` (in place when newheader is NULL). */
 static inline u32 swapw(u32 w)
 {
+#ifdef PLATFORM_PC /* the files are little-endian (PS2 tools), as the PC is: nothing to swap */
+    return w;
+#endif
     u32 out;
     u8* s = (u8*)&w;
     u8* d = (u8*)&out;
@@ -62,6 +69,21 @@ static inline u32 swapw(u32 w)
     return out;
 }
 
+#ifdef PC_PTR8
+int* SetupAnimHeader(int* addr, int* newheader)
+{
+    uptr* p = pc_native_find(addr);
+    int i;
+
+    if (p == NULL) {
+        p = pc_native_array(addr, 1, 7 * sizeof(uptr), 0x1C, "p7");
+        for (i = 0; i < 5; i++) {
+            p[i] += (uptr)addr;
+        }
+    }
+    return (int*)p;
+}
+#else
 int* SetupAnimHeader(int* addr, int* newheader)
 {
     int* p = (int*)(int)addr;
@@ -84,6 +106,7 @@ int* SetupAnimHeader(int* addr, int* newheader)
     newheader[6] = p[6];
     return newheader;
 }
+#endif
 
 s32 AnimDone(animinfo* info)
 {
@@ -222,6 +245,33 @@ static inline f32 AnimFabs(f32 x)
 /* CalcAnimInfo @0x8000EF18 -- advance one animinfo along the game clock:
  * step/quantize the frame, honour looping/one-shot, and cross-fade the
  * transition fraction while the trans window is open. */
+#ifdef PLATFORM_PC
+int gfx_game_fps(void);
+
+/* The GameCube looked at an animation 30 times a second: one was over at the first of those looks at which its last
+ * half frame was reached, not in between. Above 30 fps the end came up to a look sooner, and every attack with it.
+ * Returns the seconds after its start at which the GameCube saw the end. */
+static f32 pc_anim_end(f32 nf, f32 timescale)
+{
+    return ceilf((nf - 0.5f) * timescale * 30.0f - 0.01f) / 30.0f;
+}
+
+/* the frame DoPlayerAction saw on the GameCube: the one of the look before */
+f32 pc_anim_seen_frame(animinfo* info)
+{
+    f32 step, f;
+    if (gfx_game_fps() == 30 || info->transtime > ATime) {
+        return info->frame;
+    }
+    step = floorf((ATime - info->starttime) * 30.0f + 0.01f) - 1.0f;
+    if (step < 0.0f) {
+        return 0.0f;
+    }
+    f = floorf(0.5f + step / (30.0f * info->seqscale * AnimTimeScale));
+    return f < info->frame ? f : info->frame;
+}
+#endif
+
 s32 CalcAnimInfo(animinfo* info)
 {
     f32 timescale;
@@ -248,7 +298,7 @@ s32 CalcAnimInfo(animinfo* info)
     if (info->active == 0) {
         return 0;
     }
-    nf = *(s16*)((u8*)info->seqheader + info->animseq * 0x30 + 0x20); /* seqheader[animseq].numframes gives add + lha 32 instead of addi + lhax */
+    nf = *(s16*)((u8*)info->seqheader + info->animseq * sizeof(struct atreeseq) + 0x20); /* seqheader[animseq].numframes gives add + lha 32 instead of addi + lhax */
     if (nf == 0) {
         info->active = 0;
         info->stage |= 0xFF;
@@ -276,6 +326,12 @@ s32 CalcAnimInfo(animinfo* info)
         timescale < AnimTimeScale) {
         frame = fl;
     }
+#ifdef PLATFORM_PC
+    if (gfx_game_fps() != 30 && (f64)frame >= 0.5 + (f64)(f32)(nf - 1) &&
+        info->atime - info->starttime < pc_anim_end((f32)nf, timescale) - 0.0005f) {
+        frame = (f32)(nf - 1);   /* stands at its last frame until the GameCube's next look */
+    }
+#endif
     if ((f64)frame >= 0.5 + (f64)(f32)(nf - 1)) {
         info->stage |= 0xFF;
         info->frame = (f32)(nf - 1);
@@ -309,7 +365,7 @@ s32 AnimateTreeFrameInterp(f32 frac, animinfo* info, s32 seq, s32 frame0, s32 fr
         info->animseq = seq;
     }
     info->numframes =
-        *(s16*)((u8*)info->seqheader + info->animseq * 0x30 + 0x20); /* seqheader[animseq].numframes gives add + lha 32 instead of addi + lhax */
+        *(s16*)((u8*)info->seqheader + info->animseq * sizeof(struct atreeseq) + 0x20); /* seqheader[animseq].numframes gives add + lha 32 instead of addi + lhax */
     info->transfrac = 0.0f;
     if (frame1 > frame0) {
         info->frame = frac * (f32)(frame1 - frame0) + (f32)frame0;
@@ -350,11 +406,11 @@ u32 DoAnimation(int* animdata, animinfo* info, f32* mat, s32* scale,
     u32 count;
     s32 tdata[12];
 
-    if (*(u32*)animdata == 0) {
+    if (*(uptr*)animdata == 0) {
         return 0;
     }
-    key = (animseqinfo*)(*animdata + info->animseq * sizeof(animseqinfo));
-    data = (void*)(((s32*)info->animheader)[3] + swapw(key->animidx));
+    key = (animseqinfo*)(*(sptr*)animdata + info->animseq * sizeof(animseqinfo));
+    data = (void*)(((sptr*)info->animheader)[3] + swapw(key->animidx));
     type = swaph(key->type);
     count = swaph(key->size);
     if (info->setpanim != 0) {
@@ -399,15 +455,15 @@ u32 DoAnimation(int* animdata, animinfo* info, f32* mat, s32* scale,
             }
         }
         if (!info->transfrac) {
-            *(f32*)&animdata[0xC] = *(f32*)&tdata[0];
-            *(f32*)&animdata[0xD] = *(f32*)&tdata[1];
-            *(f32*)&animdata[0xE] = *(f32*)&tdata[2];
-            *(f32*)&animdata[0x18] = *(f32*)&tdata[4];
-            *(f32*)&animdata[0x19] = *(f32*)&tdata[5];
-            *(f32*)&animdata[0x1A] = *(f32*)&tdata[6];
-            *(f32*)&animdata[0x24] = *(f32*)&tdata[8];
-            *(f32*)&animdata[0x25] = *(f32*)&tdata[9];
-            *(f32*)&animdata[0x26] = *(f32*)&tdata[10];
+            ((struct animdata*)animdata)->xpyr[0] = *(f32*)&tdata[0];
+            ((struct animdata*)animdata)->xpyr[1] = *(f32*)&tdata[1];
+            ((struct animdata*)animdata)->xpyr[2] = *(f32*)&tdata[2];
+            ((struct animdata*)animdata)->xpos[0] = *(f32*)&tdata[4];
+            ((struct animdata*)animdata)->xpos[1] = *(f32*)&tdata[5];
+            ((struct animdata*)animdata)->xpos[2] = *(f32*)&tdata[6];
+            ((struct animdata*)animdata)->xscale[0] = *(f32*)&tdata[8];
+            ((struct animdata*)animdata)->xscale[1] = *(f32*)&tdata[9];
+            ((struct animdata*)animdata)->xscale[2] = *(f32*)&tdata[10];
         }
     }
     return type;
@@ -421,11 +477,11 @@ s32 CalcAnimation(u8* data, u8* tdata, u32* anim,
 {
     s32 res;
     u8* poseLocal = tdata;
-    u8* pyrMtx = data + 48;
+    u8* pyrMtx = data + offsetof(animdata, xpyr);
     f32* pyr = (f32*)(tdata + 16);
-    u8* xyzMtx = data + 96;
+    u8* xyzMtx = data + offsetof(animdata, xpos);
     f32* xyz = (f32*)(tdata + 32);
-    u8* xyzMtx2 = data + 144;
+    u8* xyzMtx2 = data + offsetof(animdata, xscale);
     f32 transfrac;
 
     transfrac = info->transfrac;

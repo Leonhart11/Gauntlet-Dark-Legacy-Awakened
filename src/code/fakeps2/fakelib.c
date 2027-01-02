@@ -26,6 +26,13 @@ typedef struct {
     /* 0x18 */ u32 pos;         /* seek position (sceLseek) */
     /* 0x1C */ DVDFileInfo fileInfo;
 } StreamEntry;
+#ifdef PC_PTR8 /* there a handle is the entry's number, from 1 */
+#define STREAM_OF(fd) (&sStreams[(fd) - 1])
+#define STREAMS 4
+static StreamEntry sStreams[STREAMS];
+#else
+#define STREAM_OF(fd) ((StreamEntry *)((fd) * 2))
+#endif
 
 u8 sDvdBusy;                     /* .sbss */
 /* shell3d/gcontrolpads.c functions as these PS2 shims call them: pointer pads,
@@ -275,6 +282,20 @@ void sceVu0MulMatrix(f32 (*mOut)[4], f32 (*mTransf)[4], f32 (*mIn)[4])
     f32 pad2[4][4];
     int i, j;
 
+#ifdef PLATFORM_PC /* every node of the scene, every frame: a row at a time, the same sums in the same order */
+    if (mOut != mTransf) {
+        typedef f32 Row __attribute__((vector_size(16), aligned(4)));
+        Row t0 = *(Row*)mTransf[0], t1 = *(Row*)mTransf[1], t2 = *(Row*)mTransf[2], t3 = *(Row*)mTransf[3];
+        Row r[4];
+        for (i = 0; i < 4; i++) {
+            r[i] = t0 * mIn[i][0] + t1 * mIn[i][1] + t2 * mIn[i][2] + t3 * mIn[i][3];
+        }
+        for (i = 0; i < 4; i++) {
+            *(Row*)mOut[i] = r[i];
+        }
+        return;
+    }
+#endif
     PSMTXCopy((MtxPtr) mIn, (MtxPtr) m);
     memcpy(m[3], mIn[3], 0x10);
     for (i = 0; i < 4; i++) {
@@ -494,7 +515,7 @@ s32 sceFileSize(char *FileName) {
     {
         u8 buf[0x40];
         s32 r;
-        off = (u8 *)(((u32)buf + 0x1F) & ~0x1F) - buf;
+        off = (u8 *)(((uptr)buf + 0x1F) & ~0x1F) - buf;
         do {
             r = DVDOpen(FileName, &info);
             if (r == 0) {
@@ -506,7 +527,7 @@ s32 sceFileSize(char *FileName) {
     {
         u8 buf[0x40];
         s32 r;
-        off = (u8 *)(((u32)buf + 0x1F) & ~0x1F) - buf;
+        off = (u8 *)(((uptr)buf + 0x1F) & ~0x1F) - buf;
         do {
             r = DVDClose(&info);
             if (r == 0) {
@@ -522,7 +543,7 @@ s32 sceLseek(s32 fd, s32 offset, s32 whence) {
     s32 newPos;
     StreamEntry *entry;
 
-    entry = (StreamEntry *)(fd * 2);
+    entry = STREAM_OF(fd);
     if (whence == 0) {
         entry->pos = offset;
     } else if (whence == 1) {
@@ -622,7 +643,11 @@ s32 sceRead(s32 fd, u8 *buf, s32 nbyte) {
     u32 pos;
     s32 head;
 
+#ifdef PC_PTR8
+    e = STREAM_OF(fd);
+#else
     e = (StreamEntry *)(fd << 1);
+#endif
     left = nbyte;
     pos = e->pos & ~0x1F;
     toRead = ((e->pos + left + 0x1F) & ~0x1F) - pos;
@@ -693,15 +718,20 @@ s32 sceClose(s32 fd) {
     s32 n;
     s32 p;
 
+#ifdef PC_PTR8
+#define CLOSING STREAM_OF(fd)
+#else
+#define CLOSING ((StreamEntry *)n)
     n = fd * 2;
-    off = (u8*)(((u32)buf + 0x1F) & ~0x1F) - buf;
+#endif
+    off = (u8*)(((uptr)buf + 0x1F) & ~0x1F) - buf;
     do {
-        p = DVDClose(&((StreamEntry *)n)->fileInfo);
+        p = DVDClose(&CLOSING->fileInfo);
         if (p == 0) {
             sDvdReadSync(&gDvdScratchFileInfo, buf + off, 0x20, 0);
         }
     } while (p == 0);
-    ((StreamEntry *)n)->used = 0;
+    CLOSING->used = 0;
     return 0;
 }
 
@@ -709,8 +739,14 @@ s32 sceClose(s32 fd) {
  * main.dol changes. Name from Xbox fakelib.obj, whose DMAChannel is 0x5A0 apart
  * from the next object (CurHandler) too. Element type unknown (no Xbox type). */
 static u8 DMAChannel[0x5A0];
-static StreamEntry sStreams[1];
-static u8 sStreamBuffers[1][0x4020];
+#ifdef PC_PTR8
+#else
+#define STREAMS 1
+#endif
+#ifndef PC_PTR8
+static StreamEntry sStreams[STREAMS];
+#endif
+static u8 sStreamBuffers[STREAMS][0x4020];
 
 /* Stand-in PS2 memory no code here uses: two 8 KB scratchpad blocks
  * (pb_mem.c's spaddr_mem), the 16-byte target of the register pointers
@@ -741,16 +777,16 @@ s32 sceOpen(char *path, u32 flags, ...) {
     if (!(flags & 1)) {
         return -1;
     }
-    for (i = 0; i < 1; i++) {
+    for (i = 0; i < STREAMS; i++) {
         if (!sStreams[i].used) {
             break;
         }
     }
-    if (i == 1) {
+    if (i == STREAMS) {
         return -1;
     }
     *(StreamEntry **)&e = &sStreams[i];
-    if ((u32)e & 1) {
+    if ((uptr)e & 1) {
         return -1;
     }
     e->buffer = sStreamBuffers[i];
@@ -760,7 +796,7 @@ s32 sceOpen(char *path, u32 flags, ...) {
         void *info;
         s32 off;
         info = &e->fileInfo;
-        off = (u8 *)(((u32)buf + 0x1F) & ~0x1F) - buf;
+        off = (u8 *)(((uptr)buf + 0x1F) & ~0x1F) - buf;
         do {
             r = DVDOpen(path, info);
             if (r == 0) {
@@ -770,12 +806,16 @@ s32 sceOpen(char *path, u32 flags, ...) {
     }
     e->unk1 = 1;
     e->used = 1;
-    e->bufAlign = (((u32)e->buffer + 0x1F) & ~0x1F) - (u32)e->buffer;
+    e->bufAlign = (((uptr)e->buffer + 0x1F) & ~0x1F) - (uptr)e->buffer;
     e->bufferSize = 0x4000;
     e->pos = 0;
     e->diskPos = 0;
     e->bufStart = 0;
+#ifdef PC_PTR8
+    return i + 1;
+#else
     return (u32)e >> 1;
+#endif
 }
 
 
@@ -840,6 +880,12 @@ s32 scePadSetActAlign(s32 port, s32 slot, u8* data) {
 }
 
 s32 scePadSetActDirect(s32 port, s32 slot, u8 *data) {
+#ifdef PLATFORM_PC
+    {
+        void pc_pad_rumble_level(int chan, float level);
+        pc_pad_rumble_level(slot + port * 4, data[1] / 255.0f);
+    }
+#endif
     G3DSetRumble(data[0] != 0, data[1] / 255.0f, slot + port * 4);
     return 1;
 }

@@ -4,6 +4,10 @@
  * (four weapons bouncing around), the inventory panel and the fire scroll
  * (an animated green-circle reveal of a scroll image or box, 21 frames). */
 #include "types.h"
+#ifdef PLATFORM_PC
+#include "../../../port/host/menu_pc.h"
+#include "../../../port/host/cols.h"
+#endif
 #include "code/game/message.h"
 #include "game/gamemode.h"
 #include "code/game/player.h"
@@ -96,6 +100,12 @@ static void *disp_piece(PanelPiece *piece, s32 xp, char *suffix);
 s32 draw_inventory_panel(s32 plr);
 static void animate_panel_piece(PanelPiece *piece, void *blit, s32 xp, s32 fx, f32 vec);
 void print_n_of_m(s32 idx, s32 cnt, s32 max, s32 panel_xp, u32 fade);
+#ifdef PLATFORM_PC
+/* these loops draw their own frames over the play screen, without gamemain's mark (gfx_gl.c UI Scale) */
+void gfx_hud_frame(void);
+#define PC_KEEP_HUD() do { if (game_mode & MODE_GROUP_GAME) gfx_hud_frame(); } while (0)
+#endif
+
 void *StartFireScroll(char *scrollblit, s32 firetype, s32 x, s32 y, s32 w, s32 h, s32 mirror, f32 zz);
 s32 ServeFireScroll(void);
 s32 ticks_for_firescroll(void);
@@ -138,14 +148,14 @@ void *scroll_zmask;
 int messagebox_state;
 
 /* ---- .bss ---- */
-static s32 panel_fx[4];
-static s32 panel_fx_timer[4];
+static s32 panel_fx[MAX_PLAYERS];
+static s32 panel_fx_timer[MAX_PLAYERS];
 static SaverWeapon ssave_weap[4];
-static u32 saver_levels[4];
-static void *shard_blits[4][9];
-static void *quest_blits[4][12];
-static void *panel_blits[4][4];
-static void *inv_blits[4][12];
+static u32 saver_levels[MAX_PLAYERS];
+static void *shard_blits[MAX_PLAYERS][9];
+static void *quest_blits[MAX_PLAYERS][12];
+static void *panel_blits[MAX_PLAYERS][4];
+static void *inv_blits[MAX_PLAYERS][12];
 
 /* ---- .data ---- */
 static f32 cos_table[60] = {
@@ -249,6 +259,118 @@ static inline void DrawPrompt(void *win) {
     DrawGlowText(done_scale, -0x100, y + 8, donemsg);
 }
 
+#ifdef PLATFORM_PC
+/* Online a scroll can't stop the game, which goes on for the others: it shows over play on every PC of the match (what a closed
+ * door asks for only on the PC of the hero who stands there), smaller and higher up, for as long as it takes to read. The next
+ * one waits until then; one that shows or waits already is not taken twice. */
+#define PC_SCROLL_SCALE 0.75f
+#define PC_SCROLLS 8
+static struct { s32 msg, idx; f32 left; } pc_scroll, pc_scroll_next[PC_SCROLLS];
+static s32 pc_scrolls;   /* how many wait */
+int net_remote(int num);   /* port/host/net_game.c */
+void host_log(const char *fmt, ...);
+
+static void pc_scroll_add(s32 msg, s32 idx, s32 player) {
+    char *text;
+    s32 i, font;
+    f32 left;
+
+    if (msg < 0 || idx < 0 || idx >= ScrollTextNum(0, msg) || (text = GetScrollText(0, msg, idx, &font)) == NULL) {
+        return;
+    }
+    left = 3.0f + 0.07f * strlen(text);
+    if (left > 15.0f) {
+        left = 15.0f;
+    }
+    if (pc_scroll.left > 0.0f && pc_scroll.msg == msg && pc_scroll.idx == idx) {
+        pc_scroll.left = left;
+        return;
+    }
+    for (i = 0; i < pc_scrolls; i++) {
+        if (pc_scroll_next[i].msg == msg && pc_scroll_next[i].idx == idx) {
+            return;
+        }
+    }
+    host_log("scroll: message %d line %d for player %d (0: everybody), %.1f seconds, %d before it\n", (int)msg, (int)idx, (int)player, left,
+             (int)pc_scrolls + (pc_scroll.left > 0.0f));
+    if (pc_scroll.left <= 0.0f) {
+        pc_scroll.msg = msg;
+        pc_scroll.idx = idx;
+        pc_scroll.left = left;
+    } else if (pc_scrolls < PC_SCROLLS) {
+        pc_scroll_next[pc_scrolls].msg = msg;
+        pc_scroll_next[pc_scrolls].idx = idx;
+        pc_scroll_next[pc_scrolls].left = left;
+        pc_scrolls++;
+    }
+}
+
+/* net_game.c: a hero of another PC took one */
+void pc_scroll_found(int line) {
+    pc_scroll_add(scroll_level_msg, line, 0);
+}
+
+static void pc_scroll_show(s32 pmask, s32 msg, s32 idx) {
+    s32 i;
+
+    if (msg < 0) {
+        msg = scroll_level_msg;
+    }
+    if (pmask == -1) {
+        return;   /* what is said to everybody belongs to the start of a level */
+    }
+    for (i = 0; i < MAX_PLAYERS; i++) {
+        if ((pmask & (1 << i)) && players[i].state != 0 && !net_remote(i)) {
+            break;
+        }
+    }
+    if (i < MAX_PLAYERS) {
+        pc_scroll_add(msg, idx, i + 1);
+    }
+}
+
+/* once a frame. covered: a menu or a scene is over the game, and the scroll waits */
+void pc_scroll_draw(int playing, int covered) {
+    MBBlit *blit;
+    f32 old;
+    s32 w;
+    s32 h;
+    s32 y;
+
+    if (!playing) {
+        pc_scroll.left = 0.0f;
+        pc_scrolls = 0;
+    }
+    if (covered) {
+        return;
+    }
+    if (pc_scroll.left <= 0.0f && pc_scrolls > 0) {
+        pc_scroll = pc_scroll_next[0];
+        pc_scrolls--;
+        memmove(&pc_scroll_next[0], &pc_scroll_next[1], pc_scrolls * sizeof pc_scroll_next[0]);
+    }
+    if (pc_scroll.left <= 0.0f) {
+        return;
+    }
+    pc_scroll.left -= SPF;
+    w = ScrollTextWidth(PC_SCROLL_SCALE, 0, pc_scroll.msg, pc_scroll.idx) + (s32)(0x60 * PC_SCROLL_SCALE);
+    h = ScrollTextHeight(PC_SCROLL_SCALE, 0, pc_scroll.msg, pc_scroll.idx, 3) + (s32)(0x60 * PC_SCROLL_SCALE);
+    if (w > 0x200) {
+        w = 0x200;
+    }
+    y = 0x60 - h / 2;
+    if (y < 0x14) {
+        y = 0x14;
+    }
+    blit = MBNewTempBlit(MBOX_FindTexture(gCtrlMsgScrollImg, 0), 0x100 - w / 2, y, w, h);
+    blit->prompt_player = PC_BLIT_UNDER_TEXT;
+    old = DrawStringScale;
+    DrawStringScale = PC_SCROLL_SCALE;
+    DrawScrollText(0, -0x100, y + (s32)(0x20 * PC_SCROLL_SCALE), 3, -1, 0x160C03, pc_scroll.msg, pc_scroll.idx);
+    DrawStringScale = old;
+}
+#endif
+
 s32 ScrollMessageBox(s32 pmask, s32 msg, s32 idx, s32 sound) {
     s32 oldpaused;
     s32 last;
@@ -265,7 +387,19 @@ s32 ScrollMessageBox(s32 pmask, s32 msg, s32 idx, s32 sound) {
     s32 skip;
     s32 delay;
     u32 flags;
+#ifdef PLATFORM_PC
+    s32 click;   /* the hint shows the left mouse button, not Esc */
+#endif
 
+#ifdef PLATFORM_PC
+    {
+        int net_no_help(void);
+        if (net_no_help()) {
+            pc_scroll_show(pmask, msg, idx);   /* online: it would hold everybody up */
+            return 0;
+        }
+    }
+#endif
     oldpaused = paused;
     if (idx < 0) {
         delay = 0;
@@ -275,7 +409,7 @@ s32 ScrollMessageBox(s32 pmask, s32 msg, s32 idx, s32 sound) {
         last = idx;
     }
     EnablePlayerControls();
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         WritePlayerInfo(i);
     }
     paused = 1;
@@ -287,6 +421,22 @@ s32 ScrollMessageBox(s32 pmask, s32 msg, s32 idx, s32 sound) {
     donew = FontStringWidth(donemsg, 6, done_scale) + 0x20;
     scrollblit = MBOX_NewBlit(gCtrlMsgScrollImg, 0, 0);
     xblit = MBNewBlit(0, button_tri_tex, 0xBE, 8, 0x14, 0x14);
+#ifdef PLATFORM_PC
+    click = pc_mouse_in_use();
+    {
+        s32 who = -1, count = 0;
+
+        for (i = 0; i < MAX_PLAYERS; i++) {
+            if ((pmask & (1 << i)) && players[i].state != 0) {
+                who = i;
+                count++;
+            }
+        }
+        if (count == 1 && who > 0) {
+            ((MBBlit *)xblit)->prompt_player = who + 1;   /* only this player's button closes it: show their device's */
+        }
+    }
+#endif
     for (idx = delay; idx <= last; idx++) {
         w = ScrollTextWidth(1.0f, 0, msg, idx) + 0x60;
         h = ScrollTextHeight(1.0f, 0, msg, idx, 4) + 0x60;
@@ -315,18 +465,32 @@ s32 ScrollMessageBox(s32 pmask, s32 msg, s32 idx, s32 sound) {
             BGMusicUpdate();
             DrawScrollText(0, -0x100, inity, 4, -1, color, msg, idx);
             DrawPrompt(xblit);
+#ifdef PLATFORM_PC
+            PC_KEEP_HUD();   /* a scroll or the inventory over play: the panels keep their UI Scale */
+            pc_menu_owns_mouse(); /* from the first frame, so the prompt shows the right key at once */
+            if (pc_mouse()->moved) {
+                click = 1;   /* never back to Esc while it is read */
+            }
+            pc_menu_click_closes(click);
+#endif
             MBEndFrame();
             if (delay <= 0) {
                 s32 n;
 
                 flags = 0;
                 n = 0;
-                for (i = 0; i < 4; i++) {
+                for (i = 0; i < MAX_PLAYERS; i++) {
                     if ((pmask & (1 << i)) && players[i].state != 0) {
                         n++;
                         flags |= PlayerControl[i].edges;
                     }
                 }
+#ifdef PLATFORM_PC
+                /* a click closes the scroll, as the button does */
+                if (pc_mouse()->lclick || pc_mouse()->rclick) {
+                    flags |= 0x08000000;
+                }
+#endif
                 if ((flags & 0x08000000) || n == 0) {
                     if (sound >= 0 && skip == 0) {
                         AudioSoundKill(sound);
@@ -349,6 +513,9 @@ s32 ScrollMessageBox(s32 pmask, s32 msg, s32 idx, s32 sound) {
             ClearAllPlayerControls(2);
         }
     }
+#ifdef PLATFORM_PC
+    pc_menu_click_closes(0);
+#endif
     MBRemoveBlit(xblit);
     MBBlitOrder(StartFireScroll(gCtrlMsgScrollImg, -1, x, y, w, h, 0, 0.0f), scrollblit);
     for (;;) {
@@ -359,6 +526,9 @@ s32 ScrollMessageBox(s32 pmask, s32 msg, s32 idx, s32 sound) {
         if (ServeFireScroll() == 0) {
             break;
         }
+#ifdef PLATFORM_PC
+        PC_KEEP_HUD();   /* a scroll or the inventory over play: the panels keep their UI Scale */
+#endif
         MBEndFrame();
     }
     MBRemoveBlit(scrollblit);
@@ -366,7 +536,7 @@ s32 ScrollMessageBox(s32 pmask, s32 msg, s32 idx, s32 sound) {
     messagebox_state--;
     MBKeepTempBlits = 0;
     paused = oldpaused;
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         players[i].hud_flags2 = 0;
     }
     ClearAllPlayerControls(4);
@@ -605,7 +775,7 @@ static void animate_panel_piece(PanelPiece *piece, void *blit, s32 xp, s32 fx, f
     s32 y;
     s32 idx;
 
-    if ((unsigned)blit != 0) {
+    if ((uptr)blit != 0) {
         switch (fx) {
         case 0:
             sq = vec * vec;
@@ -648,6 +818,9 @@ static void animate_panel_piece(PanelPiece *piece, void *blit, s32 xp, s32 fx, f
 }
 
 s32 draw_inventory_panel(s32 plr) {
+#ifdef PLATFORM_PC
+    PC_COLS(PC_COLS_SCREEN);
+#endif
     Player *p_ptr = &players[plr];
     s32 done = 0;
     s32 xoff = plr << 7;
@@ -782,6 +955,9 @@ static inline void init_inventory_panelCopy(s32 i) {
 static void init_panel_blits(s32 plr) {
     s32 j;
     char name[2];
+#ifdef PLATFORM_PC
+    PC_COLS(PC_COLS_SCREEN);
+#endif
 
     init_inventory_panelCopy(plr);
     if (panel_blits[plr][0] == NULL) {
@@ -789,7 +965,11 @@ static void init_panel_blits(s32 plr) {
             if (j == 2 || j == 3) {
                 name[0] = 0;
             } else {
+#ifdef PLATFORM_PC
+                name[0] = (plr & 3) + '1'; /* the disc has four sets of panels */
+#else
                 name[0] = plr + '1';
+#endif
                 name[1] = 0;
             }
             panel_blits[plr][j] = disp_piece(&Panel_Pieces[j], plr * 0x80, name);
@@ -802,11 +982,11 @@ void draw_fullscreen_inventory(void) {
 
     if (!FireScrollActiveCopy()) {
         if (full_screen_inventory_up == 0) {
-            for (i = 0; i < 4; i++) {
+            for (i = 0; i < MAX_PLAYERS; i++) {
                 init_panel_blits(i);
             }
         }
-        for (i = 0; i < 4; i++) {
+        for (i = 0; i < MAX_PLAYERS; i++) {
             draw_inventory_panel(i);
         }
         full_screen_inventory_up = 1;
@@ -817,7 +997,7 @@ static inline s32 draw_panels(void) {
     s32 i;
     s32 ok = 1;
 
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         if (draw_inventory_panel(i) == 0) {
             ok = 0;
         }
@@ -829,7 +1009,7 @@ void end_fullscreen_inventory(void) {
     s32 i;
     s32 done = 0;
 
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         panel_fx[i] = 2;
         panel_fx_timer[i] = 0;
     }
@@ -838,9 +1018,12 @@ void end_fullscreen_inventory(void) {
         ClockOncePerFrame();
         AudioQueUpdate();
         done = draw_panels();
+#ifdef PLATFORM_PC
+        PC_KEEP_HUD();   /* a scroll or the inventory over play: the panels keep their UI Scale */
+#endif
         MBEndFrame();
     }
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         panel_fx[i] = 2;
         panel_fx_timer[i] = 0;
     }
@@ -1074,7 +1257,7 @@ void ScreenSaver(void) {
         return;
     }
     saver_timer += vb_elapsed_ctl;
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         if (saver_levels[i] != PlayerControl[i].levels) {
             saver_timer = 0;
         }
@@ -1083,7 +1266,7 @@ void ScreenSaver(void) {
         saver_timer = 36000;
     }
     if (saver_timer < 36000) {
-        for (i = 0; i < 4; i++) {
+        for (i = 0; i < MAX_PLAYERS; i++) {
             saver_levels[i] = PlayerControl[i].levels;
         }
         return;
@@ -1094,7 +1277,7 @@ void ScreenSaver(void) {
         ClockOncePerFrame();
         ScreenSaverUpdate();
         PlayerControls();
-        for (i = 0; i < 4; i++) {
+        for (i = 0; i < MAX_PLAYERS; i++) {
             if (PlayerControl[i].levels != saver_levels[i]) {
                 changed = 1;
             }
@@ -1237,6 +1420,12 @@ void EmergencyDialogBox(char *pMsg, char **pChoices, s32 nChoices, s32 iCurChoic
     s32 x;
     s32 lineH;
     s32 max;
+#ifdef PLATFORM_PC
+    extern s32 pc_autosaving; /* player.c */
+    if (pc_autosaving && pChoices == NULL) {
+        return;   /* an autosave shows no notice; a question (a card error) still comes up */
+    }
+#endif
 
     win = (PBGLOBAL *)((u8 *)pbg);
     gDiskErrorShown = 1;

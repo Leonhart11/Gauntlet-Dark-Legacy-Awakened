@@ -30,6 +30,7 @@ extern "C" {
  */
 
 struct Critter;
+struct CritterDamageDef;
 struct mbnode;   /* include/game/mbnode.h */
 struct LOOKOUT; /* include/code/game/items.h (Xbox struct LOOKOUT) */
 struct item;       /* include/code/game/items.h */
@@ -314,8 +315,8 @@ typedef struct Critter {
     s16 dtgtpidx;               /* 0x126 chosen next target player             */
     s16 grabpidx;               /* 0x128 grabbed player (-1 == none)           */
     s16 ntargets;          /* 0x12A used entries of targets[]              */
-    CritterTargetInfo targets[4];      /* 0x12C sorted by CritterInsertTarget  */
-    CritterPlayerDamage playerDamage[4]; /* 0x1BC per-player damage ledger    */
+    CritterTargetInfo targets[MAX_PLAYERS];      /* 0x12C sorted by CritterInsertTarget  */
+    CritterPlayerDamage playerDamage[MAX_PLAYERS]; /* 0x1BC per-player damage ledger    */
     f32 tgtpos[4];            /* 0x1FC target position (Xbox float[4]); [3] not accessed */
     s16 didaction;            /* 0x20C current move's events fired (1, 2)    */
     s16 didfx;         /* 0x20E current move's sfx played (1, 2)      */
@@ -374,7 +375,7 @@ extern s32 MaxCritColnodes;
 extern void *CritterMem[4];
 extern s32 SafeRockItemIdx[16];
 extern f32 SafeRockActiveCounter[16];
-extern f32 CritterPlayerNTargets[4];
+extern f32 CritterPlayerNTargets[MAX_PLAYERS];
 extern s32 NumCritterInsts;
 extern s32 NumCritterAnimInsts;
 extern s16 CritterCounter;
@@ -418,6 +419,16 @@ void *CritterLineCollide(f32 tgtrad, f32 dtime, f32 *startp,
                          f32 *endp, f32 *resp, s32 fxid,
                          s32 towards);
 void CritterCollideStart(f32 *pt, f32 rad, Critter *skip);
+#ifdef PLATFORM_PC   /* aiming at a boss with the pointer or the right stick (the end of critter.c) */
+struct Player;
+extern s32 pc_boss_throwing;
+void pc_boss_aim_off(s32 n);
+s32 pc_boss_aim_at(s32 n, const struct Player *p, f32 px, f32 py, f32 *u, f32 *v);
+s32 pc_boss_aim_close(s32 n, const struct Player *p, f32 *reach, f32 *u, f32 *v);
+const f32 *pc_boss_swing(const struct Player *p, const f32 *from, f32 *attdir, f32 *attdist, s32 *enemyidx, s32 hit);
+const f32 *pc_boss_aim_spot(s32 n);
+void pc_boss_throw(s32 n, const f32 *from, f32 *dir, f32 speed, f32 weight, f32 shot);
+#endif
 void CritterSetFxHitTime(f32 dtime, Critter *critter, s32 fxid);
 void CritterDoKnockback(Critter *critter);
 void CritterUpdateCounters(Critter *critter);

@@ -21,6 +21,9 @@
 #include "code/game/enemy.h"
 #include "code/game/pmotion.h"
 #include "code/game/gamemain.h"
+#ifdef PLATFORM_PC
+#include "../../../port/host/net_game.h"
+#endif
 
 
 static Camera cam_bak;
@@ -63,6 +66,11 @@ void LoadStage(void) {
     LoadWorldData(recorded_wave);
     LoadAllRecords();
 
+#ifdef PLATFORM_PC
+    if (net_progress() != NULL) {
+        return;   /* online the level's story so far is done again, on every PC alike (net_game.c) */
+    }
+#endif
     item = Items;
     for (i = 0; i < NumItems; i++, item++) {
         if (item->info == 0 ||
@@ -156,18 +164,37 @@ void SaveStage(s32 exitidx, s32 player, f32* pos, u32 unused) {
     numwobjbak = count;
 }
 
+#ifdef PLATFORM_PC
+/* online: where the hero who took the way to a secret level stood; everybody comes back there */
+const f32* pc_stage_pos(void) {
+    return secret_pos;
+}
+void pc_stage_place(int wave, int leader, const f32* pos) {
+    recorded_wave = wave;
+    secret_leader[0] = leader;
+    secret_pos[0] = pos[0];
+    secret_pos[1] = pos[1];
+    secret_pos[2] = pos[2];
+}
+#endif
+
 void LoadAllRecords(void) {
     u8 unused[16];
     s32 i;
     s32 first = 1;
 
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         if (players[i].state == 1) {
             if (first != 0) {
                 players[i].pos[0] = secret_pos[0];
                 first = 0;
                 players[i].pos[1] = secret_pos[1];
                 players[i].pos[2] = secret_pos[2];
+#ifdef PLATFORM_PC
+                if (net_on() && i != secret_leader[0]) {
+                    pc_place_beside(i, secret_leader[0], secret_pos);   /* not inside the hero of another PC */
+                }
+#endif
             } else {
                 get_player_pos(i, 2);
             }
@@ -178,6 +205,11 @@ void LoadAllRecords(void) {
     init_game_cam(1);
     ExitState = 0;
     GetRightPath();
+#ifdef PLATFORM_PC
+    if (net_follows()) {
+        return;   /* this PC's camera was wherever its hero had been: it starts anew by the hero */
+    }
+#endif
     CopyCam(&cam_bak, Cam);
 
     for (i = 0; i < 7; i++) {

@@ -21,6 +21,9 @@
 #include "code/game/controls.h"
 #include "code/game/boss.h"
 #include "gc/movieplayer.h"
+#ifdef PLATFORM_PC
+#include "../../../port/host/net_game.h"
+#endif
 #include "code/game/btext.h"
 #include "code/game/options.h"
 #include "code/game/attract.h"
@@ -69,13 +72,21 @@ typedef struct MapPosList {
  * names; mapblit gets the "map_%s_%02d" blits and mapblit2 the "ldmap_%s_%02d"
  * ones (0x68 apart, as in the PDB); textbuf (strcpy) and tempbuf (line
  * buffer) are CaptionTextSub's. Xbox tempbuf is 0x40, GC's is 0x108. */
-static char tbuf[0x40];
-static void *mapblit[4];
-static void *mapblit2[4];
-static void *map_dash_blit[8];
-static char textbuf[0x400];
-static char tempbuf[0x108];
-AuxWiz gGoodWiz;
+/* AuxScene views these as one block: GC_ORDERED_BSS keeps that layout on the PC. */
+GC_ORDERED_BSS(gdlaux, 01) static char tbuf[0x40];
+GC_ORDERED_BSS(gdlaux, 02) static void *mapblit[4];
+GC_ORDERED_BSS(gdlaux, 03) static void *mapblit2[4];
+GC_ORDERED_BSS(gdlaux, 04) static void *map_dash_blit[8];
+GC_ORDERED_BSS(gdlaux, 05) static char textbuf[0x400];
+GC_ORDERED_BSS(gdlaux, 06) static char tempbuf[0x108];
+GC_ORDERED_BSS(gdlaux, 07) AuxWiz gGoodWiz;
+#ifdef PLATFORM_PC
+void OSPanic(const char* file, int line, const char* msg, ...);
+__attribute__((constructor)) static void pc_check_aux_block(void) {
+    if (!GC_AT_OFFSET(tbuf, offsetof(AuxScene, wiz), &gGoodWiz))
+        OSPanic("auxscreen.c", 0, "auxscreen block layout differs from the GameCube");
+}
+#endif
 
 /* .sdata: Xbox auxscreen.obj names in the same order (glow pulse fade/hold, glow time,
  * map2 crossfade time, wizard exit time). */
@@ -200,7 +211,7 @@ void DoGoodWizard(void) {
 
     mask2 = 0;
     mask = 0;
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         if (players[i].state == 1) {
             mask |= players[i].save.stuff[players[i].character].runes;
             mask2 |= players[i].save.stuff[players[i].character].shards;
@@ -430,7 +441,7 @@ void DoGoodWizard(void) {
         AnimateATree(&menu->wiz.tree, 0, 0);
         calc_good_wiz_attn(0, 0);
         if (auto_exit_timer <= EXIT_SKIN_TIME) {
-            for (i = 0; i < 4; i++) {
+            for (i = 0; i < MAX_PLAYERS; i++) {
                 if (players[i].state == 1) {
                     SetSkinFX(&players[i].skinfx, TextureExit, 10, 1, 0.5f);
                 }
@@ -465,7 +476,7 @@ s32 hide_rune_stones(void *atree) {
 
     result = 1;
     mask = 0;
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         p = &players[i];
         if (p->state == 1) {
             mask |= p->save.stuff[p->character].runes;
@@ -491,8 +502,8 @@ void calc_good_wiz_attn(s32 init, s32 newattn) {
     Player *p;
 
     if (newattn != 0 || good_wiz_plyr_attn < 0 || players[good_wiz_plyr_attn].state != 1) {
-        for (i = 0; i < 4; i++) {
-            if (++good_wiz_plyr_attn >= 4) {
+        for (i = 0; i < MAX_PLAYERS; i++) {
+            if (++good_wiz_plyr_attn >= MAX_PLAYERS) {
                 good_wiz_plyr_attn = 0;
             }
             if (players[good_wiz_plyr_attn].state == 1) {
@@ -533,7 +544,7 @@ void calc_wizard_pos(f32 *pos) {
     pos[0] = BossStartPos[0];
     pos[1] = BossStartPos[1];
     pos[2] = BossStartPos[2];
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         if (players[i].state == 1 || players[i].state == 8) {
             pos[0] += players[i].pos[0];
             pos[1] += players[i].pos[1];
@@ -577,7 +588,11 @@ s32 init_gamemovie(s32 flag) {
     MBOX_ResetUnlockedModels(2);
     delete_map_blits();
     movietype = 1;
+#ifdef PLATFORM_PC
+    if (attract_skip == 0 && !(AuxLevels & 0x10) && (skip_wave == 0 || net_movie_called())) {
+#else
     if (attract_skip == 0 && !(AuxLevels & 0x10) && skip_wave == 0) {
+#endif
         if (flag == 0x2C) {
             PlayVQMovie("victory");
             movieactive = 0;
@@ -611,7 +626,7 @@ void delete_map_blits(void) {
     for (i = 0; i < 8; i++) {
         freeHandle(&map_dash_blit[i]);
     }
-    for (j = 0; j < 4; j++) {
+    for (j = 0; j < MAX_PLAYERS; j++) {
         del_player_blits(j);
     }
 }
@@ -754,6 +769,13 @@ static inline s32 ClampInt(s32 v, s32 lo, s32 hi) {
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
+#ifdef PLATFORM_PC
+static s32 pc_map_shown;   /* the world's map comes first, then the loading picture over the whole screen */
+int pc_loading_picture(void) {
+    return pc_map_shown && map_glow_timer > mapglow_tottime;
+}
+#endif
+
 s32 do_mapscreen(s32 comeback) {
     s32 done = 1;
     s32 i;
@@ -849,6 +871,11 @@ s32 do_mapscreen(s32 comeback) {
         }
     }
     maptimeleft -= vb_elapsed;
+#ifdef PLATFORM_PC
+    if (!net_all_loaded(paused == 0 && maploaddone == 0x63 && done && maptimeleft <= 0)) {
+        return 0;   /* online everybody starts together */
+    }
+#endif
     if (paused == 0 && maploaddone == 0x63 && done && maptimeleft <= 0) {
         MapMusicEnd();
         return 1;
@@ -868,10 +895,13 @@ s32 init_mapscreen(s32 time, s32 comeback) {
     id = game_wave;
     game_mode = 0x400F;
     ResetModels(-2, 1, -1);
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         setup_player_display(i);
     }
     ret = LoadGauntWorldStart(id);
+#ifdef PLATFORM_PC
+    pc_map_shown = comeback == 0 && level_data->mapdata != NULL;
+#endif
     if (comeback == 0 && level_data->mapdata != NULL) {
         sprintf(tbuf, "maps/level%s", level_data->name);
         mapmodel = LoadModel(tbuf, 0, 0, -1);

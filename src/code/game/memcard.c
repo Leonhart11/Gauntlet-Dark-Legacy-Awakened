@@ -25,6 +25,9 @@
 #include "code/game/message.h"
 #include "code/game/options.h"
 #include "code/mb/vsprintf.h"
+#ifdef PLATFORM_PC
+#include "code/game/player.h"
+#endif
 
 /* ---- libc ------------------------------------------------------------- */
 #include "game/libc.h"
@@ -187,6 +190,270 @@ static inline void endSaveCacheTransaction(void) {
     gSaveImageSrc = 0;
 }
 
+#ifdef PLATFORM_PC
+/* PC: heroes are not kept in the Memory Card's one Gauntlet file (8 heroes; the whole file is read, staged and
+   written again on each save) but each in its own small file (port/sdk/card.c pc_hero_*), as many as wanted; the
+   list stays in memory. The options go with each hero save to their own file too. The heroes already on the card
+   are copied out once, at the same numbers; the card file is left as it was. */
+typedef struct PcHeroFile {
+    char magic[4];          /* "GDLH" */
+    u32 version;            /* 1, or 2: in one of the colours of players 5 to 8 (pc_hero_version) */
+    SavedFileInfo info;
+    SaveFileBlock block;
+} PcHeroFile;
+typedef struct PcOptsFile {
+    char magic[4];          /* "GDLO" */
+    u32 size;               /* sizeof(PREFS) */
+    PREFS opts;
+} PcOptsFile;
+int pc_heroes_copied(void);
+int pc_heroes_set_copied(void);
+int pc_hero_exists(int num);
+int pc_hero_read(int num, void *buf, int size);
+int pc_hero_write(int num, const void *buf, int size);
+int pc_hero_rewrite(int num, const void *buf, int size);
+int pc_hero_remove(int num);
+int trials_hero_rename(int file, const char *was, const char *name, int done);   /* port/host/trials.c */
+void online_profile_renamed(int file, const char *was, const char *name);        /* port/host/online.c */
+int pc_hero_scan(int *nums, int max);
+int pc_opts_read(void *buf, int size);
+int pc_opts_write(const void *buf, int size);
+void host_log(const char *fmt, ...);
+static PcHeroFile pc_hero_buf;
+
+/* The four-player releases (1.0.0-beta1) have no room for the colours of players 5 to 8 and read past their tables with
+   one. They take only version 1 and list anything else as "Damaged", so a hero in such a colour is saved as version 2;
+   the others stay readable there. */
+static u32 pc_hero_version(const SaveFileBlock *b) {
+    s32 color = ((const s8 *)b)[0x0A];   /* PlayerSave.last_color */
+    return color >= 4 && color < NUM_COLORS ? 2 : 1;
+}
+static s32 pc_hero_ok(const PcHeroFile *h) {
+    return memcmp(h->magic, "GDLH", 4) == 0 && (h->version == 1 || h->version == 2);
+}
+static SavedFileInfo *pc_dir;           /* entry n = hero file n; level -1 = free */
+static s32 pc_dir_cap, pc_dir_last = -1, pc_dir_ready;
+
+void *host_alloc(size_t size);   /* port/host/host.c */
+void host_free(void *p);
+
+static void pc_dir_fit(s32 n) {
+    s32 cap = pc_dir_cap ? pc_dir_cap : 64;
+    SavedFileInfo *more;
+    s32 i;
+    if (n <= pc_dir_cap) {
+        return;
+    }
+    while (cap < n) {
+        cap *= 2;
+    }
+    more = (SavedFileInfo *)host_alloc(cap * sizeof(SavedFileInfo));
+    if (pc_dir_cap) {
+        memcpy(more, pc_dir, pc_dir_cap * sizeof(SavedFileInfo));
+        host_free(pc_dir);
+    }
+    pc_dir = more;
+    for (i = pc_dir_cap; i < cap; i++) {
+        memset(&pc_dir[i], 0, sizeof(SavedFileInfo));
+        pc_dir[i].level = -1;
+        strcpy(pc_dir[i].name, "Empty");
+    }
+    pc_dir_cap = cap;
+}
+
+static void pc_dir_name_fix(SavedFileInfo *e) {
+    if (e->level == -1 || e->name[0] == 0) {
+        memset(e->name, 0, sizeof(e->name));
+        strcpy(e->name, "Empty");
+    } else if (strncmp(e->name, "Empty", 8) == 0 || strncmp(e->name, "_____", 8) == 0) {
+        memset(e->name, 0, sizeof(e->name));
+        strcpy(e->name, "NoName");
+    }
+}
+
+static void pc_heroes_copy_from_card(void) {
+    SavedFileInfo *e;
+    s32 i, to;
+    s32 n = 0;
+    s32 ok = 0;
+    static PcHeroFile old;
+
+    if (pc_heroes_copied()) {
+        return;
+    }
+    if (beginSaveCacheOk()) {
+        ok = 1;
+        for (i = 0; i < 8; i++) {
+            e = &((AllDirInfo *)gSaveRecordPtr->dir)->entries[i];
+            if (e->level == -1 || e->name[0] == 0) {
+                continue;
+            }
+            memcpy(pc_hero_buf.magic, "GDLH", 4);
+            pc_hero_buf.version = pc_hero_version(&gSaveRecordPtr->files[i]);
+            pc_hero_buf.info = *e;
+            pc_hero_buf.block = gSaveRecordPtr->files[i];
+            to = i;
+            if (pc_hero_exists(i)) {   /* an earlier copy did not finish: never write over a hero saved since */
+                if (pc_hero_read(i, &old, sizeof(old)) && memcmp(&old, &pc_hero_buf, sizeof(old)) == 0) {
+                    continue;
+                }
+                for (to = 8; pc_hero_exists(to); to++) {
+                }
+            }
+            if (pc_hero_write(to, &pc_hero_buf, sizeof(pc_hero_buf))) {
+                n++;
+            } else {
+                ok = 0;
+            }
+        }
+    }
+    endSaveCacheTransaction();
+    if (ok) {
+        pc_heroes_set_copied();
+    }
+    host_log("saves: %d heroes copied from the Memory Card file to save\\heroes%s\n", (int)n,
+             ok ? "" : " (not finished: tried again at the next start)");
+}
+
+static void pc_dir_load(void) {
+    s32 *nums;
+    s32 n, i, k;
+
+    if (pc_dir_ready) {
+        return;
+    }
+    pc_dir_ready = 1;
+    pc_heroes_copy_from_card();
+    pc_dir_fit(2);
+    n = pc_hero_scan(NULL, 0);
+    nums = (s32 *)malloc((n + 1) * sizeof(s32));
+    k = pc_hero_scan((int *)nums, n);
+    if (k < n) {
+        n = k;
+    }
+    for (i = 0; i < n; i++) {
+        if (!pc_hero_read(nums[i], &pc_hero_buf, sizeof(pc_hero_buf)) || !pc_hero_ok(&pc_hero_buf)) {
+            /* listed as taken, so no new hero is saved over it (a save there by hand asks first) */
+            host_log("saves: hero file %d can't be read as a hero, left alone\n", (int)nums[i]);
+            memset(&pc_hero_buf, 0, sizeof(pc_hero_buf));
+            strcpy(pc_hero_buf.info.name, "Damaged");
+        }
+        if (pc_hero_buf.info.level == -1 || pc_hero_buf.info.name[0] == 0) {
+            continue;
+        }
+        pc_dir_fit(nums[i] + 2);
+        pc_dir[nums[i]] = pc_hero_buf.info;
+        pc_dir_name_fix(&pc_dir[nums[i]]);
+        if (nums[i] > pc_dir_last) {
+            pc_dir_last = nums[i];
+        }
+    }
+    free(nums);
+    host_log("saves: %d hero files\n", (int)n);
+}
+
+/* how many entries the Load/Save lists have: every hero file number up to the last one, then one free */
+s32 pc_dir_count(void) {
+    pc_dir_load();
+    pc_dir_fit(pc_dir_last + 2);
+    return pc_dir_last + 2;
+}
+
+/* may a hero of this name be saved to file i without asking? Yes if the file holds that hero or is not there; the disk is
+   asked, not the list: another copy of the game may have saved a hero there since */
+s32 pc_hero_file_free_for(s32 i, const char *name) {
+    if (!pc_hero_exists(i)) {
+        return 1;
+    }
+    return name != NULL && (!pc_hero_read(i, &pc_hero_buf, sizeof(pc_hero_buf)) || !pc_hero_ok(&pc_hero_buf) ||
+                            strncmp(((const PlayerSave *)&pc_hero_buf.block)->name, name, 8) == 0);
+}
+
+SavedFileInfo *pc_dir_entry(s32 i) {
+    static SavedFileInfo none = { -1, 0, "Empty" };
+    pc_dir_load();
+    if (i < 0 || i >= pc_dir_cap) {
+        return &none;
+    }
+    return &pc_dir[i];
+}
+
+/* the class hero i was last played as, and that class's level; 0: the file can't be read as a hero */
+s32 pc_dir_about(s32 i, s32 *cls, s32 *level) {
+    const PlayerSave *hero = (const PlayerSave *)&pc_hero_buf.block;
+    if (!pc_hero_read(i, &pc_hero_buf, sizeof(pc_hero_buf)) || !pc_hero_ok(&pc_hero_buf) || hero->last_alttype < 0 ||
+        hero->last_alttype >= 16) {
+        return 0;
+    }
+    *cls = hero->last_alttype;
+    *level = ExpToLevel(hero->atts[hero->last_alttype].exp);
+    return 1;
+}
+
+/* deletes hero i (select.c asks first); its number is free again. 0: the file could not be moved away, nothing changed */
+s32 pc_dir_delete(s32 i) {
+    pc_dir_load();
+    if (i < 0 || i >= pc_dir_cap || !pc_hero_remove(i)) {
+        return 0;
+    }
+    host_log("saves: hero file %d deleted (%.8s)\n", (int)i, pc_dir[i].name);
+    pc_dir[i].level = -1;
+    pc_dir_name_fix(&pc_dir[i]);
+    while (pc_dir_last >= 0 && pc_dir[pc_dir_last].level < 0) {
+        pc_dir_last--;
+    }
+    return 1;
+}
+
+/* gives hero i, listed as `was`, another name (select.c asks for it and checks it). Nothing else in the file changes, and the hero's
+   other files go by its number. What the endless content keeps names its hero: it knows both names until the hero's file has the new
+   one, so wherever this stops, the hero is whole. 0: nothing changed */
+s32 pc_dir_rename(s32 i, const char *was, const char *name) {
+    char old[8], now[8];
+    SavedFileInfo e;
+    PlayerSave *hero = (PlayerSave *)&pc_hero_buf.block;
+    pc_dir_load();
+    if (i < 0 || i >= pc_dir_cap || pc_dir[i].level < 0 || name[0] == 0 ||
+        !pc_hero_read(i, &pc_hero_buf, sizeof(pc_hero_buf)) || !pc_hero_ok(&pc_hero_buf)) {
+        return 0;
+    }
+    e = pc_hero_buf.info;
+    pc_dir_name_fix(&e);
+    if (strncmp(e.name, was, 8) != 0) {   /* another copy of the game saved another hero there since */
+        host_log("saves: hero file %d holds another hero now, not renamed\n", (int)i);
+        return 0;
+    }
+    memcpy(old, hero->name, 8);
+    memset(now, 0, sizeof(now));
+    strncpy(now, name, 7);
+    if (!trials_hero_rename(i, old, now, 0)) {
+        host_log("saves: hero file %d not renamed, its other file can't be changed\n", (int)i);
+        return 0;
+    }
+    memcpy(hero->name, now, 8);
+    memset(pc_hero_buf.info.name, 0, sizeof(pc_hero_buf.info.name));
+    memcpy(pc_hero_buf.info.name, now, 8);
+    if (!pc_hero_rewrite(i, &pc_hero_buf, sizeof(pc_hero_buf))) {
+        return 0;
+    }
+    trials_hero_rename(i, old, now, 1);
+    pc_dir[i] = pc_hero_buf.info;
+    pc_dir_name_fix(&pc_dir[i]);
+    online_profile_renamed(i, was, now);
+    host_log("saves: hero file %d renamed, %.8s to %.8s\n", (int)i, was, now);
+    return 1;
+}
+
+void pc_prefs_apply(PREFS *p);
+
+static void pc_opts_apply(PREFS *p) {
+    static PcOptsFile o;
+    if (pc_opts_read(&o, sizeof(o)) && memcmp(o.magic, "GDLO", 4) == 0 && o.size == sizeof(PREFS)) {
+        *p = o.opts;
+    }
+}
+#endif
+
 /* Xbox/PS2 MEMCARD static save_vmu_directory(port, slot) (PDB parameters);
  * PS2 add_vmu_file calls it and keeps its result in a local, as here; that
  * local holds the frame slot an unused pad array stood in for. */
@@ -208,6 +475,29 @@ static inline s32 save_vmu_directory(s32 port, s32 slot) {
 s32 add_vmu_file(s32 port, s32 slot, s32 file, const char *desc, s32 level, s32 type) {
     s32 ret;
 
+#ifdef PLATFORM_PC
+    if (file >= 0) {   /* the hero's own file: its list entry */
+        SavedFileInfo *e;
+        pc_dir_load();
+        pc_dir_fit(file + 2);
+        e = &pc_dir[file];
+        memset(e->name, 0, sizeof(e->name));
+        strncpy(e->name, desc, 8);
+        e->level = level;
+        e->type = type;
+        if (level >= 0 && file > pc_dir_last) {
+            pc_dir_last = file;
+        }
+        if (!pc_hero_read(file, &pc_hero_buf, sizeof(pc_hero_buf)) || memcmp(pc_hero_buf.magic, "GDLH", 4) != 0) {
+            pc_dir_name_fix(e);
+            return 0;
+        }
+        pc_hero_buf.info = *e;
+        ret = pc_hero_write(file, &pc_hero_buf, sizeof(pc_hero_buf));
+        pc_dir_name_fix(e);
+        return ret;
+    }
+#endif
     strncpy((&gCardDirSlots[port])[slot].entries[file].name, desc, 8);
     (&gCardDirSlots[port])[slot].entries[file].level = level;
     (&gCardDirSlots[port])[slot].entries[file].type = type;
@@ -300,6 +590,9 @@ s32 get_vmu_directory(s32 port, s32 slot) {
     s32 i;
     s32 ret;
 
+#ifdef PLATFORM_PC
+    return pc_dir_count();
+#endif
     ret = load_vmu_directory(port, slot);
     if (!ret) {
         return -1;
@@ -359,6 +652,17 @@ s32 saveLoad(s32 portnum, s32 slotnum, s32 filenum, SaveFileBlock *pbuf, s32 *ps
     u8 *top;
     u32 size;
 
+#ifdef PLATFORM_PC
+    if (filenum >= 0) {   /* the hero's own file */
+        pc_dir_load();
+        if (pc_hero_read(filenum, &pc_hero_buf, sizeof(pc_hero_buf)) && pc_hero_ok(&pc_hero_buf)) {
+            *pbuf = pc_hero_buf.block;
+            return 1;
+        }
+        host_log("saves: hero file %d can't be read\n", (int)filenum);
+        return 0;
+    }
+#endif
     if (saveMount(portnum, slotnum, 0) <= 0) {
         return 0;
     }
@@ -411,6 +715,34 @@ s32 saveSave(s32 portnum, s32 slotnum, s32 filenum, SaveFileBlock *pbuf, s32 siz
     u8 *top;
     u32 size;
 
+#ifdef PLATFORM_PC
+    if (filenum >= 0) {   /* the hero's own file with its list entry, then the options */
+        static PcOptsFile o;
+        const PlayerSave *hero = (const PlayerSave *)pbuf;
+        pc_dir_load();
+        pc_dir_fit(filenum + 2);
+        memcpy(pc_hero_buf.magic, "GDLH", 4);
+        pc_hero_buf.version = pc_hero_version(pbuf);
+        memset(&pc_hero_buf.info, 0, sizeof(pc_hero_buf.info));
+        strncpy(pc_hero_buf.info.name, hero->name, 8);
+        pc_hero_buf.info.level = hero->leveltot;
+        pc_hero_buf.info.type = hero->last_alttype;
+        pc_hero_buf.block = *pbuf;
+        if (!pc_hero_write(filenum, &pc_hero_buf, sizeof(pc_hero_buf))) {
+            return 0;
+        }
+        pc_dir[filenum] = pc_hero_buf.info;
+        pc_dir_name_fix(&pc_dir[filenum]);
+        if (filenum > pc_dir_last) {
+            pc_dir_last = filenum;
+        }
+        memcpy(o.magic, "GDLO", 4);
+        o.size = sizeof(PREFS);
+        o.opts = GamePrefs;
+        pc_opts_write(&o, sizeof(o));
+        return 1;
+    }
+#endif
     if (saveMount(portnum, slotnum, 0) <= 0) {
         return 0;
     }
@@ -511,6 +843,9 @@ void InitPreferences(void) {
         if (beginSaveCacheTransaction()) {
             *p = gSaveRecordPtr->opts;
         }
+#ifdef PLATFORM_PC
+        pc_opts_apply(p);
+#endif
         cardExit();
         cardWaitResult();
         OSSetCurrentHeap(gMemCardPrevHeap);
@@ -520,6 +855,9 @@ void InitPreferences(void) {
         LogfilePrintf(msg + i);
         gSaveImageSrc = 0;
         p->mono_stereo = soundModeIsStereo();
+#ifdef PLATFORM_PC
+        pc_prefs_apply(p);   /* options.c: game.ini has the last word */
+#endif
     }
 }
 
@@ -806,11 +1144,17 @@ s32 check_prefs_loaded(s32 port, s32 slot) {
         } else {
             ret = 0;
         }
+#ifdef PLATFORM_PC
+        pc_opts_apply(&GamePrefs);
+#endif
         cardExit();
         cardWaitResult();
         restoreCardHeapAndCache();
         LogfilePrintf(sFinishSaveCache);
         GamePrefs.mono_stereo = resetImageSrcIsStereo();
+#ifdef PLATFORM_PC
+        pc_prefs_apply(&GamePrefs);   /* options.c: game.ini has the last word */
+#endif
     }
     return ret;
 }
@@ -856,7 +1200,21 @@ static inline u32 checksumForLoad(void *data, u32 size) {
     return sum;
 }
 
+#ifdef PLATFORM_PC
+/* PC: the "Memory Card" is the save folder. Nothing is shown while it works; what can really go wrong is told in these
+   words, whatever the card's own message would be. */
+static char sPcCantSave[] =
+    "The game can't use its save folder.\nThe disk may be full,\nor the folder may be write-protected.\n"
+    "If you decide to continue without saving,\nyour heroes will not be kept.\n";
+static const char sPcSaveDamaged[] =
+    "The game's save file is damaged\nand must be replaced.\nHeroes saved in their own files\nare not affected.";
+static const char sPcSaveStays[] = "The damaged save file can't be replaced.\nSaving is turned off.";
+#endif
+
 static inline u8 askRetryOnLoad(char *msg) {
+#ifdef PLATFORM_PC
+    msg = sPcCantSave;
+#endif
     switch (saveMenuPrompt(msg, sPromptOptsRetry, 2)) {
     case 0:
         return 1;
@@ -885,12 +1243,26 @@ static inline s32 askThreeWayOnLoad(char *msg, char **opts) {
 static inline void drawCardMessageBothBuffers(char *msg) {
     s32 i;
 
+#ifdef PLATFORM_PC
+    return;   /* "Accessing Memory Card..." */
+#endif
     for (i = 0; i < 2; i++) {
         pageSaveCacheOut();
         EmergencyDialogBox(msg, 0, 0, 0);
         pageSaveCacheIn();
     }
 }
+
+/* behind the texts, off from sPromptOkYesNo */
+#ifdef PC_PTR8
+#define sPromptPool_optsA(msgs) sPromptPool.optsA
+#define sPromptPool_optsB(msgs) sPromptPool.optsB
+#define SAVE_GAME_NAME(msgs) sSaveGameName
+#else
+#define sPromptPool_optsA(msgs) ((char **)((msgs) + 0x758))
+#define sPromptPool_optsB(msgs) ((char **)((msgs) + 0x764))
+#define SAVE_GAME_NAME(msgs) ((msgs) + 0x770)
+#endif
 
 u8 loadGauntletSave(void) {
     char *msgs = sPromptOkYesNo;
@@ -1013,7 +1385,7 @@ retry:
         goto retry;
     }
     if (needFormat) {
-        switch (askThreeWayOnLoad(msg, (char **)(msgs + 0x758))) {
+        switch (askThreeWayOnLoad(msg, sPromptPool_optsA(msgs))) {
         case 0:
             drawCardMessageBothBuffers(msgs + 0x704);
             cardFormat(0);
@@ -1055,7 +1427,7 @@ retry:
         while (n != 0) {
             n--;
             CARDGetStatus(0, gCardDirBuf[n].fileNo, (CARDStat *)stat);
-            if (strcmp(stat, msgs + 0x770) == 0) {
+            if (strcmp(stat, SAVE_GAME_NAME(msgs)) == 0) {
                 found = 1;
                 fileNo = gCardDirBuf[n].fileNo;
                 break;
@@ -1063,6 +1435,10 @@ retry:
         }
         cardUnlock();
         if (cardWaitResult() != 0) {
+#ifdef PLATFORM_PC
+            saveMenuPrompt(sPcCantSave, sPromptOptsOk, 1);
+            return 0;
+#endif
             saveMenuPrompt(sCardError, sPromptOptsOk, 1);
             return 0;
         }
@@ -1079,15 +1455,19 @@ retry:
                 TEXGetPalette(&gBannerTexPal, sBannerTpl);
                 TEXGetPalette(&gIconTexPal, sIconTpl);
             }
-            src = (SaveRecord *)buildSaveImage(msgs + 0x770, gSaveImageSrc, gBannerTexPal, gIconTexPal, 2, 0, (char *)sSaveDataTitle);
+            src = (SaveRecord *)buildSaveImage(SAVE_GAME_NAME(msgs), gSaveImageSrc, gBannerTexPal, gIconTexPal, 2, 0, (char *)sSaveDataTitle);
             cardReadFile(0, fileNo, gSaveWriteBuf);
             result = cardWaitResult();
             *gSaveRecordPtr = *src;
             sum = gSaveRecordPtr->checksum;
             gSaveRecordPtr->checksum = 0;
             if (sum != checksumForLoad(gSaveRecordPtr, sizeof(SaveRecord)) || gSaveRecordPtr->okay != 0x4F4B4159) {
+#ifdef PLATFORM_PC
+                saveMenuPrompt(sPcSaveDamaged, sPromptOptsOk, 1);
+#else
                 saveMenuPrompt(sSaveCorrupt, sPromptOptsOk, 1);
-                switch (CARDDelete(0, msgs + 0x770)) {
+#endif
+                switch (CARDDelete(0, SAVE_GAME_NAME(msgs))) {
                 case 0:
                     goto retry;
                 case -128:
@@ -1100,7 +1480,11 @@ retry:
                 default:
                     goto retry;
                 }
+#ifdef PLATFORM_PC
+                saveMenuPrompt(sPcSaveStays, sPromptOptsOk, 1);
+#else
                 saveMenuPrompt(sDeleteError, sPromptOptsOk, 1);
+#endif
                 gCardState[0][0] = -1;
                 gCardPresent[0][0] = -1;
                 gCardSerialNo[0][0] = 0;
@@ -1139,7 +1523,13 @@ retry:
         needFiles = 1;
     }
     if (cardGetUsedPercent() < needBytes || cardGetFreeFiles() < needFiles) {
-        switch (askThreeWayOnLoad(msgs + 0x258, (char **)(msgs + 0x764))) {
+#ifdef PLATFORM_PC
+        if (!askRetryOnLoad(NULL)) {
+            return 0;
+        }
+        goto retry;
+#endif
+        switch (askThreeWayOnLoad(msgs + 0x258, sPromptPool_optsB(msgs))) {
         case 0:
             goto retry;
         case 1:
@@ -1150,17 +1540,26 @@ retry:
         }
     } else {
         if (!ok) {
+#ifndef PLATFORM_PC   /* PC: the file is made without a word */
             saveMenuPrompt(msgs + 0x540, sPromptOptsOk, 1);
+#endif
             gSaveRecordPtr->opts = GamePrefs;
             memcpy(gSaveRecordPtr->dir, gCardDirSlots, 0x80);
             memset(gSaveRecordPtr->files, 0, 0xA1A0);
             if ((s32)(u8)writeGauntletSave() == 1) {
+#ifndef PLATFORM_PC
                 saveMenuPrompt(msgs + 0x510, sPromptOptsOk, 1);
+#endif
                 ok = 1;
                 gCardState[0][0] = 3;
                 gCardPresent[0][0] = 1;
                 gCardSerialNo[0][0] = serial;
             } else {
+#ifdef PLATFORM_PC
+                if (gCardState[0][0] == -1) {
+                    return 0;   /* "Continue Without Saving" was the answer: don't ask again and again */
+                }
+#endif
                 saveMenuPrompt(msgs + 0x524, sPromptOptsOk, 1);
                 goto retry;
             }
@@ -1184,6 +1583,9 @@ static inline u32 checksumForWrite(void *data, u32 size) {
 }
 
 static inline u8 askRetryOnWrite(char *msg) {
+#ifdef PLATFORM_PC
+    msg = sPcCantSave;
+#endif
     switch (saveMenuPrompt(msg, sPromptOptsRetry, 2)) {
     case 0:
         return 1;
@@ -1195,6 +1597,12 @@ static inline u8 askRetryOnWrite(char *msg) {
     }
 }
 
+/* writeGauntletSave reaches its .rodata strings as offsets from sFinishSaveCache; the PC build names them */
+#ifdef PLATFORM_PC
+#define MC_STR(off, name) ((char *)(name))
+#else
+#define MC_STR(off, name) (strs + (off))
+#endif
 u8 writeGauntletSave(void) {
     char *msgs = sPromptOkYesNo;
     char *strs = (char *)sFinishSaveCache;
@@ -1205,19 +1613,21 @@ u8 writeGauntletSave(void) {
     if (gSaveImageSrc == 0) {
         gSaveImageSrc = loadOpeningBanner();
         if (gSaveImageSrc == 0) {
-            OSPanic(strs + 0x260, 0x3FB, strs + 0x26C);
+            OSPanic(MC_STR(0x260, sSrcName), 0x3FB, MC_STR(0x26C, sBannerMissing));
         }
         gIconTexPal = 0;
         gBannerTexPal = 0;
-        TEXGetPalette(&gBannerTexPal, strs + 0x2A0);
-        TEXGetPalette(&gIconTexPal, strs + 0x2B8);
+        TEXGetPalette(&gBannerTexPal, MC_STR(0x2A0, sBannerTpl));
+        TEXGetPalette(&gIconTexPal, MC_STR(0x2B8, sIconTpl));
     }
     while (1) {
+#ifndef PLATFORM_PC   /* PC: no "Do not touch the POWER Button" */
         for (i = 0; i < 2; i++) {
             pageSaveCacheOut();
             EmergencyDialogBox(msgs + 0x598, 0, 0, 0);
             pageSaveCacheIn();
         }
+#endif
         cardMount(0, gCardWorkArea, cardRemovedCallback);
         switch (cardWaitResult()) {
         case 0:
@@ -1232,16 +1642,18 @@ u8 writeGauntletSave(void) {
             }
             continue;
         }
-        dst = (SaveRecord *)buildSaveImage(msgs + 0x770, gSaveImageSrc, gBannerTexPal, gIconTexPal, 2, 0, strs + 0x2CC);
+        dst = (SaveRecord *)buildSaveImage(SAVE_GAME_NAME(msgs), gSaveImageSrc, gBannerTexPal, gIconTexPal, 2, 0, MC_STR(0x2CC, sSaveDataTitle));
         gSaveRecordPtr->okay = 0x4F4B4159;
         gSaveRecordPtr->checksum = 0;
         gSaveRecordPtr->checksum = checksumForWrite(gSaveRecordPtr, sizeof(SaveRecord));
         *dst = *gSaveRecordPtr;
+#ifndef PLATFORM_PC
         for (i = 0; i < 2; i++) {
             pageSaveCacheOut();
             EmergencyDialogBox(msgs + 0x6B0, 0, 0, 0);
             pageSaveCacheIn();
         }
+#endif
         cardWriteFile(0, &sSaveHdr, gSaveWriteBuf);
         if (cardWaitResult() != 0) {
             if (!askRetryOnWrite(msgs + 0x5EC)) {
@@ -1485,12 +1897,18 @@ s32 memCardErrorPrompt(const char *msg) {
     return ret;
 }
 
+#ifdef PLATFORM_PC
+#include "../../../port/host/menu_pc.h"
+#endif
 s32 saveMenuPrompt(const char *msg, char **options, s32 count) {
     s32 stick;
     s32 sel;
     s32 timer;
     u8 paused;
 
+#ifdef PLATFORM_PC
+    host_log("message: %s\n", msg);
+#endif
     sel = 0;
     timer = 30;
     dcsAramWrite(GetHiMemCacheTop() - 0x310000, 0x9E0000, 0x310000);
@@ -1501,6 +1919,12 @@ s32 saveMenuPrompt(const char *msg, char **options, s32 count) {
     }
     do {
         EmergencyDialogBox(msg, options, count, sel);
+#ifdef PLATFORM_PC
+        pc_menu_owns_mouse();   /* Enter accepts, as in the other menus */
+        if (count == 1 && pc_mouse()->lclick) {
+            break;              /* a click closes a notice with only OK */
+        }
+#endif
         stick = padMenuStickY(-1);
         if (padButtonPressed(-1, 4) != 0 || stick > 0) {
             sel++;
@@ -1542,17 +1966,18 @@ void pageSaveCacheOut(void) {
 }
 
 /* The module's .data (0x8011CDE0..0x8011D568): prompt strings, option lists, save name */
-char sPromptOkYesNo[0xC] =
+/* (loadGauntletSave and writeGauntletSave reach all six as offsets from sPromptOkYesNo: GC_ORDERED_DATA keeps the order on the PC) */
+char sPromptOkYesNo[0xC] GC_ORDERED_DATA(gdlmc, 01) =
     "Ok\0"
     "\0"
     "Yes\0"
     "No";
-char sPromptRetry[0x8] =
+char sPromptRetry[0x8] GC_ORDERED_DATA(gdlmc, 02) =
     "Retry";
-char sPromptContinueNoSave[0xD0] =
+char sPromptContinueNoSave[0xD0] GC_ORDERED_DATA(gdlmc, 03) =
     "Continue Without Saving\0"
     "The Memory Card in Memory Card Slot A\nis not compatible with\nGauntlet Dark Legacy\nIf you decide to continue without saving,\n you will not be able to save\nyour game at a later stage.\n";
-char sPromptFormat[0x3DC] =
+char sPromptFormat[0x3DC] GC_ORDERED_DATA(gdlmc, 04) =
     "Format\0"
     "\0"
     "Manage Memory Card\0"
@@ -1573,7 +1998,7 @@ char sPromptFormat[0x3DC] =
     "\0"
     "\0"
     "The device in Memory Card Slot A\nis damaged and cannot be used.\nIf you decide to continue without saving,\nyou will not be able to save your game at a later stage.\n";
-struct PromptPool sPromptPool = {
+struct PromptPool sPromptPool GC_ORDERED_DATA(gdlmc, 05) = {
     "The Memory Card in Memory Card Slot A\nWas Removed.\nGame Save will be disabled.\0"
     "\0"
     "Save File Created!\0"
@@ -1592,5 +2017,13 @@ struct PromptPool sPromptPool = {
     {sPromptFormat, sPromptRetry, sPromptContinueNoSave},
     {sPromptRetry, sPromptFormat + 8, sPromptContinueNoSave},
 };
-char sSaveGameName[0x18] =
+char sSaveGameName[0x18] GC_ORDERED_DATA(gdlmc, 06) =
     "Gauntlet - Dark Legacy";
+#ifdef PLATFORM_PC
+void OSPanic(const char* file, int line, const char* msg, ...);
+__attribute__((constructor)) static void pc_check_memcard_block(void) {
+    if (!GC_AT_OFFSET(sPromptOkYesNo, 0x14, sPromptContinueNoSave) || !GC_AT_OFFSET(sPromptOkYesNo, 0xE4, sPromptFormat) ||
+        !GC_AT_OFFSET(sPromptOkYesNo, 0x4C0, &sPromptPool) || !GC_AT_OFFSET(sPromptOkYesNo, 0x4C0 + sizeof(struct PromptPool), sSaveGameName))
+        OSPanic("memcard.c", 0, "prompt block layout differs from the GameCube");
+}
+#endif

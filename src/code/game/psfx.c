@@ -28,7 +28,15 @@
 #include "code/game/camera.h"
 #include "code/game/gauntworld.h"
 #include "code/game/items.h"
+#ifdef PLATFORM_PC
+#include "code/game/critter.h"
+extern s32 pc_mouse_aimed[MAX_PLAYERS];   /* controls.c */
+#endif
 #include "game/libc.h"
+
+#ifndef offsetof
+#define offsetof(type, memb) ((u32) & ((type*)0)->memb)
+#endif
 
 static const char psfx_str_psys[] = "Unable to generate psys";
 static const char psfx_str_toolarge[] = "pdata file %s: file on disk go too large for buffer";
@@ -38,10 +46,10 @@ static const char psfx_str_nofile[] = "No player data file: %s";
  * plyr_data_copy, plyr_data_size, PlayerData and plyr_data_mem are PS2 psfx.c names (by
  * LoadPlyrData/LoadPdataFile/InitPlyrData use and sizes). */
 static char tbuf[0x20];
-static s32 plyr_data_type[4];
-static void *plyr_data_copy[4];
+static s32 plyr_data_type[MAX_PLAYERS];
+static void *plyr_data_copy[MAX_PLAYERS];
 static s32 plyr_data_size[16];
-plyr_data *PlayerData[4];
+plyr_data *PlayerData[MAX_PLAYERS];
 u8 *partner_parent;
 s32 weaptrail_dalpha = 32;
 
@@ -53,12 +61,23 @@ typedef struct PsfxLightColors { /* SfxSetLight colour, indexed by char_type */
     PsfxVec vec[8];
 } PsfxLightColors;
 
+#ifdef PLATFORM_PC
+f32 *pc_hero_light(s32 color);   /* combat.c */
+#endif
 PsfxLightColors plight_color = { {
     { 2.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 2.0f }, { 0.0f, 2.0f, 2.0f }, { 0.0f, 2.0f, 0.0f },
     { 2.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 2.0f }, { 0.0f, 2.0f, 2.0f }, { 0.0f, 2.0f, 0.0f } } };
 void *plyr_data_mem[16] = { NULL };
 
 
+
+#ifdef PLATFORM_PC
+/* The GameCube shows four copies of the weapon, a 30 Hz frame apart, the last one 6 ticks (0.1 s) old. So above 30 fps
+ * too: a new copy only when the GameCube had a frame, each gone at 7 ticks (between its 6 and 8). Their age is kept
+ * here, since the node's whole-number alpha loses the fraction of a short frame. */
+#define TRAIL_TICKS 7.0f
+static f32 pc_weap_trail_age[MAX_PLAYERS][8];
+#endif
 
 void PlayerDoWeapTrail(Player *pp) {
     f32 wmat[16];
@@ -77,7 +96,7 @@ void PlayerDoWeapTrail(Player *pp) {
     u32 object;
 
     lastIndex = pp->weap_trail_max;
-    if (pp->node == NULL || vb_elapsed == 0) {
+    if (pp->node == NULL || VB_SMOOTH(vb_elapsed) == 0) {
         return;
     }
 
@@ -87,12 +106,18 @@ void PlayerDoWeapTrail(Player *pp) {
         while (index <= lastIndex) {
             slot = &pp->weap_trail_node[index];
             if ((node = *slot) != NULL) {
+#ifdef PLATFORM_PC
+                pc_weap_trail_age[pp->index][index] += vb_elapsed_f;
+                alpha = pc_weap_trail_age[pp->index][index] < TRAIL_TICKS
+                            ? (s32)(weaptrail_dalpha * pc_weap_trail_age[pp->index][index]) : 255;
+#else
                 if ((((mbnode *)node)->flags & 0x200) != 0) {
                     alpha = 255 - ((mbnode *)node)->alpha;
                 } else {
                     alpha = 0;
                 }
                 alpha += weaptrail_dalpha * vb_elapsed;
+#endif
                 if (alpha >= 255) {
                     alpha = 255;
                     *slot = MBRemoveNode(node, 1);
@@ -125,6 +150,11 @@ void PlayerDoWeapTrail(Player *pp) {
                 chosenIndex = maxi;
             }
             GetWorldMat(pp->weaphold_node, wmat, 0);
+#ifdef PLATFORM_PC
+            if (!pc_steps30) {
+                return;
+            }
+#endif
             if (mini <= lastIndex) {
                 node = pp->weap_trail_node[mini];
                 if (node != NULL) {
@@ -138,12 +168,15 @@ void PlayerDoWeapTrail(Player *pp) {
             }
 
             node = pp->weaphold_node;
-            slot = (mbnode **)((u8 *)pp + chosenIndex * 4);
+            slot = (mbnode **)((u8 *)pp + chosenIndex * sizeof(mbnode *));
             object = (((mbnode *)node)->index & 0xFFFF) | (pp->geo_handle << 16);
-            if (*(slot += 0x202) != NULL) {
+            if (*(slot += offsetof(Player, weap_trail_node) / sizeof(mbnode *)) != NULL) {
                 MBRemoveNode(*slot, 1);
             }
             *slot = MBNewObject(object, wmat, 0, 0x800);
+#ifdef PLATFORM_PC
+            pc_weap_trail_age[pp->index][chosenIndex] = 0.0f;
+#endif
             if (chosenIndex > pp->weap_trail_max) {
                 pp->weap_trail_max = chosenIndex;
             }
@@ -446,11 +479,17 @@ s32 PlyrSfxDoDamageSub(Player *pp, plyr_damage *damage, s32 attatch, f32 *loc) {
                         Effects[handle].flags |= 0x8000;
                     }
                 }
+#ifdef PLATFORM_PC
+                if (damage->radius || damage->hitrad) {   /* the disc has a color per class here */
+                    SfxSetLight(handle, pc_hero_light(pp->class_id), 2.0 * (damage->radius ? damage->radius : damage->hitrad));
+                }
+#else
                 if (damage->radius) {
                     SfxSetLight(handle, (f32 *)&plight_color.vec[pp->char_type], 2.0 * damage->radius);
                 } else if (damage->hitrad) {
                     SfxSetLight(handle, (f32 *)&plight_color.vec[pp->char_type], 2.0 * damage->hitrad);
                 }
+#endif
                 if (damage->speed_min > 0.0f) {
                     f32 speed = 0.5f * (damage->speed_max - damage->speed_min) + damage->speed_min;
 
@@ -460,6 +499,21 @@ s32 PlyrSfxDoDamageSub(Player *pp, plyr_damage *damage, s32 attatch, f32 *loc) {
                         vel[2] = pp->mat[10];
                     } else {
                         CalcPlayerSfxVel(pp, speed, vel);
+#ifdef PLATFORM_PC
+                        if (pp->action == 99 && speed > 0.0f && pc_mouse_aimed[index & 7]) {   /* a strong throw that is a wave: at the part of a boss aimed at */
+                            f32 way[3];
+                            s32 k;
+                            for (k = 0; k < 3; k++) {
+                                way[k] = vel[k] / speed;
+                            }
+                            pc_boss_throwing = 1;
+                            pc_boss_throw(index & 7, pos, way, speed, damage->weight, damage->hitrad);
+                            pc_boss_throwing = 0;
+                            for (k = 0; k < 3; k++) {
+                                vel[k] = way[k] * speed;
+                            }
+                        }
+#endif
                     }
                     if (damage->type == 2) {
                         if (0.0f != damage->angle) {
@@ -516,8 +570,13 @@ s32 DoPlyrSfx(s32 *pp, s32 fxidx, f32 *fxpos, s32 attatch, s32 pfxidx) {
     entry = &PlayerData[index]->sfx[fxidx];
     flags = entry->flags;
     if (flags & 0x400) {
+#ifdef PC_PTR8
+        MBTreeSetFlags(((Player *)pp)->node, 1, 0);
+        MBTreeSetFlags(((Player *)pp)->node->child, 2, 2);
+#else
         MBTreeSetFlags((void *)pp[0x74 / 4], 1, 0);
         MBTreeSetFlags(*(void **)(pp[0x74 / 4] + 0x78), 2, 2);
+#endif
     }
     if (flags & 0x100) {
         s32 vol = entry->maxlen;
@@ -528,7 +587,7 @@ s32 DoPlyrSfx(s32 *pp, s32 fxidx, f32 *fxpos, s32 attatch, s32 pfxidx) {
         PsfxDoParticle((Player *)pp, entry, pfxidx);
     } else if (!(flags & 0x200)) {
         if (attatch == 0) {
-            MulVecMat3(entry->offset, toffset, (f32 *)((u8 *)pp + 0x14));
+            MulVecMat3(entry->offset, toffset, (f32 *)((u8 *)pp + offsetof(Player, mat)));
         } else {
             toffset[0] = entry->offset[0];
             toffset[1] = entry->offset[1];
@@ -551,7 +610,7 @@ s32 DoPlyrSfx(s32 *pp, s32 fxidx, f32 *fxpos, s32 attatch, s32 pfxidx) {
         result = DoPlyrSfxSub((Player *)pp, entry, tpos, attatch, flags, pfxidx);
     }
     if (entry->sndidx >= 0 && !(flags & 0x0F000000)) {
-        AudioPlaySound(entry->sndidx, 0xE0, (f32 *)((u8 *)pp + 0x44), 1);
+        AudioPlaySound(entry->sndidx, 0xE0, (f32 *)((u8 *)pp + offsetof(Player, pos)), 1);
     }
     if (flags & 2) {
         ShakeCamera(0, 0, 0x5A, 0x64, 0.1f);
@@ -599,7 +658,7 @@ s32 DoPlyrSfxSub(Player *pp, plyr_sfx* sfx, f32* tpos, s32 attatch, u32 fxflags,
             return handle;
         }
         if (fxflags & 0x80) {
-            SfxSetMat(handle, (u8 *)pp + 0x14, pp->node->mat[3]);
+            SfxSetMat(handle, (u8 *)pp + offsetof(Player, mat), pp->node->mat[3]);
         } else if (fxflags & 0x40) {
             if ((fxflags & 0x2000) && partner_parent != NULL) {
                 pp = (Player *)partner_parent;
@@ -607,7 +666,7 @@ s32 DoPlyrSfxSub(Player *pp, plyr_sfx* sfx, f32* tpos, s32 attatch, u32 fxflags,
             if (attatch != 0) {
                 MulVecMat4(tpos, tpos, pp->mat);
             }
-            SfxSetMat(handle, (u8 *)pp + 0x14, tpos);
+            SfxSetMat(handle, (u8 *)pp + offsetof(Player, mat), tpos);
         } else if (attatch != 0) {
             void* v;
             if ((fxflags & 0x2000) && partner_parent != NULL) {
@@ -629,9 +688,14 @@ s32 DoPlyrSfxSub(Player *pp, plyr_sfx* sfx, f32* tpos, s32 attatch, u32 fxflags,
         if (fxflags & 0x20000) {
             SfxSetStreak(handle, WeaponStreakTex, streak_color[pp->class_id], 0x40, 2.0f, 1.0f);
         }
-        if (*(u32*)Effects[handle].atree.root != 0) {
+        if (*(uptr*)Effects[handle].atree.root != 0) {
             MBTreeSetAmbientAdd(*(void**)Effects[handle].atree.root, 0x1FF, 1);
         }
+#ifdef PLATFORM_PC
+        if ((sfx->color & 0xFFFFFF) != 0xFFFFFF) {   /* the Sorceress's kisses: yellow, red or green by the move on the disc */
+            MBTreeSetColor(*(void**)Effects[handle].atree.root, streak_color[pp->class_id], 1);
+        } else
+#endif
         if (sfx->color != 0xFFFFFFFF) {
             MBTreeSetColor(*(void**)Effects[handle].atree.root, sfx->color, 1);
         }
@@ -652,7 +716,7 @@ void PsfxDoParticle(Player *pp, plyr_sfx *sfx, s32 pfxidx) {
     s32 flags = sfx->flags;
     s32 type;
     s32 sfxidx = sfx->sfxidx;
-    s32 sndidx = sfx->sndidx;
+    sptr sndidx = sfx->sndidx;
     f32 time = sfx->maxlen;
     f32 scale = sfx->scale;
     void *model;
@@ -727,7 +791,7 @@ void PlayerSfxInitData(Player *pp, plyr_sfx *sfx, s32 num, void *atreelist) {
 }
 
 void PlayerSfxInit(Player *pp, plyr_sfx *sfx, void *list) {
-    s32 *node;
+    sptr *node;
     s32 id;
     s32 t;
 
@@ -751,7 +815,7 @@ void PlayerSfxInit(Player *pp, plyr_sfx *sfx, void *list) {
             if (sfx->snddesc[0] != 0) {
                 sprintf(tbuf, "%s%s", pp->prefix, sfx->snddesc);
                 id = MBOX_FindObject_Sub(tbuf, pp->geo_handle, pp->geo_handle, 1);
-                node = (s32 *)AtreeFindMbidxNode(pp->atree.root, id);
+                node = (sptr *)AtreeFindMbidxNode(pp->atree.root, id);
                 if (node != NULL) {
                     sfx->sndidx = *node;
                 } else {
@@ -780,7 +844,7 @@ static inline void ClearPlyrDataCopy(s32 index) {
 void ClearAllPlyrData(void) {
     s32 i;
 
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         if (PlayerData[i] != NULL) {
             ClearPlyrDataCopy(i);
         }
@@ -809,6 +873,9 @@ void ClearPlyrData(s32 index) {
 #define TAG(s) (((s)[0] << 24) | ((s)[1] << 16) | ((s)[2] << 8) | (s)[3])
 
 static inline u32 swap32(u32 value) {
+#ifdef PLATFORM_PC /* the files are little-endian (PS2 tools), as the PC is: nothing to swap */
+    return value;
+#endif
     u32 result;
     u8 *src = (u8 *) &value;
     u8 *dst = (u8 *) &result;
@@ -892,9 +959,25 @@ void LoadPlyrData(s32 index, s32 alttype, s32 doresolve) {
         if (plyr_data_mem[alttype] != NULL) {
             memcpy(plyr_data_copy[index], plyr_data_mem[alttype], plyr_data_size[alttype]);
             ok = MBSetupWad(&wad, plyr_data_copy[index]);
+#ifdef PC_PTR8
+            {
+                /* new copies every time: the file has just been put there again */
+                plyr_data *data = MBGetFromWad(&wad, TAG("PDAT"), &numplyr);
+                plyr_sfx *rows = MBGetFromWad(&wad, TAG("SFXX"), &numplyrsfx);
+
+                PlayerData[index] = pc_native_array(data, numplyr, sizeof(plyr_data), 0x180, "4 p2 372");
+                rows = pc_native_array(rows, numplyrsfx, sizeof(plyr_sfx), 0x50, "12 p1 64");
+                for (i = 0; i < numplyrsfx; i++) {
+                    rows[i].sndidx = (s32)rows[i].sndidx;
+                }
+                PlayerData[index]->sfx = rows;
+                PlayerData[index]->damage = MBGetFromWad(&wad, TAG("DAMG"), &numplyrdamage);
+            }
+#else
             PlayerData[index] = MBGetFromWad(&wad, TAG("PDAT"), &numplyr);
             PlayerData[index]->sfx = MBGetFromWad(&wad, TAG("SFXX"), &numplyrsfx);
             PlayerData[index]->damage = MBGetFromWad(&wad, TAG("DAMG"), &numplyrdamage);
+#endif
             PlayerData[index]->initflag = 0;
             plyr_data_type[index] = alttype;
             if (ok) {
@@ -1005,6 +1088,30 @@ void LoadPlyrData(s32 index, s32 alttype, s32 doresolve) {
 }
 
 
+#ifdef PLATFORM_PC
+/* what a character has of a stat at a level, before anything bought; which: 0 Strength, 1 Armor, 2 Magic, 3 Speed (the order of
+ * PlayerSaveAttributes). Read from the file in memory: LoadPlyrData would put this character in the place of the one being played */
+f32 pc_class_stat(s32 alttype, s32 which, s32 level) {
+    static const u8 at[4] = {0x28, 0x38, 0x40, 0x30};   /* plyr_data *_min on the disc, *_max behind it */
+    ChunkTable wad;
+    s32 num = 0;
+    const u8 *data;
+    f32 range[2], v;
+
+    if (alttype < 0 || alttype >= 16 || which < 0 || which > 3 || plyr_data_mem[alttype] == NULL) {
+        return 0.0f;
+    }
+    MBSetupWad(&wad, plyr_data_mem[alttype]);   /* changes nothing in the file on the PC */
+    data = (const u8 *)MBGetFromWad(&wad, TAG("PDAT"), &num);
+    if (data == NULL || num < 1) {
+        return 0.0f;
+    }
+    memcpy(range, data + at[which], sizeof range);
+    v = range[0] + (f32)((level - 1) * 5);
+    return v < range[1] ? v : range[1];
+}
+#endif
+
 /* PS2/Xbox InitPlyrData: same body with PS2 LoadPdataFile inlined; PS2 game_init_data calls it. */
 void InitPlyrData(void)
 {
@@ -1014,7 +1121,7 @@ void InitPlyrData(void)
     plyr_data_mem[i] = NULL;
     if (LoadPdataFile(i) > max) { max = plyr_data_size[i]; }
   }
-  for (i = 0; i < 4; i++) {
+  for (i = 0; i < MAX_PLAYERS; i++) {
     plyr_data_type[i] = -1;
     plyr_data_copy[i] = AllocMem(max);
     PlayerData[i] = NULL;

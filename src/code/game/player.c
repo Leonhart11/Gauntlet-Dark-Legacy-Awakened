@@ -72,6 +72,9 @@
 #include "code/game/btext.h"
 #include "code/game/tutorial.h"
 #include "code/game/message.h"
+#ifdef PLATFORM_PC
+#include "hero_check.h"
+#endif
 #include "code/game/menu.h"
 #include "code/game/options.h"
 #include "code/game/attract.h"
@@ -84,6 +87,32 @@
 #include "code/game/enemy.h"
 #include "code/game/psfx.h"
 #include "game/vec3f.h"
+#ifdef PLATFORM_PC
+#include "../../../port/host/coop.h"
+#include "../../../port/host/net_game.h"
+#include "../../../port/host/trials.h"
+#include "../../../port/host/trialmods.h"
+#include "../../../port/host/rewards.h"
+#include "../../../port/host/spectate.h"
+#include "../../../port/host/cols.h"
+#include "../../../port/host/recolor.h"
+#include "../../../port/host/items_pc.h"
+
+/* Players 5 to 8 bring four more colours: teal, Tyrian purple, orange-red and white. The disc has no art for them, so
+   each borrows the files, names and voices of one of the four old colours and its pictures are recoloured as they
+   load (port/host/recolor.c). */
+const u8 pc_base_color[NUM_COLORS] = { 0, 1, 2, 3, 3 /* teal: green */, 1 /* purple: blue */, 2 /* orange-red: red */, 0 /* white: yellow */ };
+
+/* The order the colors are chosen in: the disc's own order, each followed by the new color made from it. Only the order:
+   the color numbers are in the hero files and the online messages and stay as they are. */
+static const u8 pc_color_order[NUM_COLORS] = { 0, 7 /* white */, 1, 5 /* purple */, 2, 6 /* orange-red */, 3, 4 /* teal */ };
+
+int pc_color_step(int color, int by) {
+    int i;
+    for (i = 0; i < NUM_COLORS - 1 && pc_color_order[i] != color; i++) {}
+    return pc_color_order[(i + by + NUM_COLORS) % NUM_COLORS];
+}
+#endif
 
 #ifndef offsetof
 #define offsetof(type, memb) ((u32) & ((type*)0)->memb)
@@ -97,8 +126,8 @@
  * (0xC40 bytes) then players. Declaration order is address order.
  */
 static void* potion_blit_idx[5];    /* 0x000 (0x80274EA0) potion type -> texture */
-static void* rune13_blit[4];       /* 0x014 RUNE13 icons */
-static void* quest_blit[4];        /* 0x024 QUEST_ICON blits */
+static void* rune13_blit[MAX_PLAYERS];       /* 0x014 RUNE13 icons */
+static void* quest_blit[MAX_PLAYERS];        /* 0x024 QUEST_ICON blits */
 static u8 hud_pad_034[0x4C0];      /* 0x034 (0x80274ED4) unknown; no code here uses it */
 static char tbuf[0x20];            /* 0x4F4 (0x80275394) sprintf/path scratch */
 
@@ -117,7 +146,7 @@ s32 PlayerAttacking(s32 pidx, s32 level) {
     return 0;
 }
 
-PlayerModelSlot PlayerModelData[4]; /* 0x514 (0x802753B4) */
+PlayerModelSlot PlayerModelData[MAX_PLAYERS]; /* 0x514 (0x802753B4) */
 static PlayerModelSlot *getEntry(s32 i) {
     return &PlayerModelData[i];
 }
@@ -136,7 +165,12 @@ typedef struct GotIt {
     /* 0x14 */ void* blit1;        /* count text blit */
     /* 0x18 */ void* blit2;        /* item icon blit */
 } GotIt;
-static GotIt got_it[24];           /* 0x694 (0x80275534) */
+#ifdef PLATFORM_PC
+#define GOT_ITS 64                 /* a crystal shows above every hero, and there can be eight */
+#else
+#define GOT_ITS 24
+#endif
+static GotIt got_it[GOT_ITS];      /* 0x694 (0x80275534) */
 
 f32 PlayerStartPos[3]; /* 0x934 (0x802757D4) kill_player stores
                                 * the leaving player's pos here; six other TUs
@@ -164,15 +198,15 @@ typedef struct MiniInvState {
     /* 0x1C */ s32 depth_z[2];          /* blit tex ids 0xF9F1, 0xF9F2 */
     /* 0x24 */ char* label_string;      /* current powerup label */
 } MiniInvState;
-static MiniInvState mini_inv[4];    /* 0x940 (0x802757E0) */
+static MiniInvState mini_inv[MAX_PLAYERS];    /* 0x940 (0x802757E0) */
 
-static void* level_blit[4];        /* 0x9E0 (0x80275880) BTMBK_LEVL level backdrop */
-static MBBlit* turbo_blits[4][7];        /* 0x9F0 (0x80275890) power-meter septet */
-static void* ability_blit[4][4];       /* 0xA60 (0x80275900) key icons */
-static void* bkg_key[4][8];   /* 0xAA0 (0x80275940) crystal icons */
-static void* bkg_rune[4][12];     /* 0xB20 (0x802759C0) rune-stone icons */
-static void* bkg_blit[4][6];     /* 0xBE0 (0x80275A80) portrait frame set */
-Player players[4];            /* 0xC40 (0x80275AE0), ends at 0x80282850 */
+static void* level_blit[MAX_PLAYERS];        /* 0x9E0 (0x80275880) BTMBK_LEVL level backdrop */
+static MBBlit* turbo_blits[MAX_PLAYERS][7];        /* 0x9F0 (0x80275890) power-meter septet */
+static void* ability_blit[MAX_PLAYERS][4];       /* 0xA60 (0x80275900) key icons */
+static void* bkg_key[MAX_PLAYERS][8];   /* 0xAA0 (0x80275940) crystal icons */
+static void* bkg_rune[MAX_PLAYERS][12];     /* 0xB20 (0x802759C0) rune-stone icons */
+static void* bkg_blit[MAX_PLAYERS][6];     /* 0xBE0 (0x80275A80) portrait frame set */
+Player players[MAX_PLAYERS];            /* 0xC40 (0x80275AE0), ends at 0x80282850 */
 
 
 /*
@@ -375,18 +409,24 @@ char player_desc_uc[17][4] = {
     "SUM",
 };
 
-static char* player_color[4] = {
+static char* player_color[NUM_COLORS] = {
     "yel",
     "blu",
     "red",
     "gre",
+#ifdef PLATFORM_PC
+    "gre", "blu", "red", "yel", /* pc_base_color */
+#endif
 };
 
-char* player_color_uc[4] = {
+char* player_color_uc[NUM_COLORS] = {
     "YEL",
     "BLU",
     "RED",
     "GRE",
+#ifdef PLATFORM_PC
+    "GRE", "BLU", "RED", "YEL", /* pc_base_color */
+#endif
 };
 
 static char* player_blit_color[4] = {
@@ -485,20 +525,37 @@ static const s32 lbl_80113E18[4] = { 1, 15, 37, 51 };
  * definitions, which keeps them in .data; declared with their size, MWCC
  * puts objects of 8 bytes or less in .sdata. */
 u8 heart_rate[4] = { 0x00, 0x5A, 0x3C, 0x1E };
+#ifdef PLATFORM_PC
+static u32 player_pal[NUM_COLORS] = { 0x00FFFF80, 0x0087CEEB, 0x00FFC0E0, 0x0080FF80, 0x0060F0E0, 0x00E090FF, 0x00FFA060, 0x00FFFFFF };
+static u32 player_rgb[NUM_COLORS] = { 0x00787800, 0x001E1E78, 0x00780000, 0x00006400, 0x00006464, 0x005A0064, 0x008C3200, 0x00787878 };
+static u32 player_inactive_rgb[NUM_COLORS] = { 0x005A5A1E, 0x001E1E69, 0x00642828, 0x001E4B1E, 0x001E4B4B, 0x00461E4B, 0x00643C1E, 0x00505050 };
+#else
 static u32 player_pal[4] = { 0x00FFFF80, 0x0087CEEB, 0x00FFC0E0, 0x0080FF80 };
 static u32 player_rgb[4] = { 0x00787800, 0x001E1E78, 0x00780000, 0x00006400 };
 static u32 player_inactive_rgb[4] = { 0x005A5A1E, 0x001E1E69, 0x00642828, 0x001E4B1E };
+#endif
 
-static f32 player_light_color[4][4] = {
+static f32 player_light_color[NUM_COLORS][4] = {
     { 2.0f, 2.0f, 1.5f, 0.0f },
     { 1.5f, 1.5f, 2.0f, 0.0f },
     { 2.0f, 1.5f, 1.5f, 0.0f },
     { 1.5f, 2.0f, 1.5f, 0.0f },
+#ifdef PLATFORM_PC
+    { 1.5f, 2.0f, 2.0f, 0.0f },
+    { 1.9f, 1.4f, 2.0f, 0.0f },
+    { 2.0f, 1.7f, 1.3f, 0.0f },
+    { 2.0f, 2.0f, 2.0f, 0.0f },
+#endif
 };
 
 /* box_lx 0x80120238, box_cx 0x80120240 (tutorial.c reads box_cx) */
+#ifdef PLATFORM_PC
+u16 box_lx[MAX_PLAYERS] = { 0x0, 0x80, 0x100, 0x180, 0x200, 0x280, 0x300, 0x380 };
+u16 box_cx[MAX_PLAYERS] = { 0x40, 0xC0, 0x140, 0x1C0, 0x240, 0x2C0, 0x340, 0x3C0 };
+#else
 u16 box_lx[4] = { 0x0, 0x80, 0x100, 0x180 };
 u16 box_cx[4] = { 0x40, 0xC0, 0x140, 0x1C0 };
+#endif
 
 static char sHANDOFDEATH[15] = "HANDOFDEATHPUP";
 static char sHEALTHVAMP[14] = "HEALTHVAMPPUP";
@@ -697,15 +754,15 @@ static inline void Vec3f_Sub(Vec3f *out, Vec3f *a, Vec3f *b) {
 
 
 /* The node is read by offset: with ((Player *)obj)->node->mat[3][i] PlayerSetGrabbed grows by one instruction (0xE4 -> 0xE8 bytes). */
-static inline void attachToParentAt(u8 *obj, s32 parent, f32 *pos) {
+static inline void attachToParentAt(u8 *obj, sptr parent, f32 *pos) {
     ((Player *)obj)->saved_pos[0] = ((Player *)obj)->pos[0];
     ((Player *)obj)->saved_pos[1] = ((Player *)obj)->pos[1];
     ((Player *)obj)->saved_pos[2] = ((Player *)obj)->pos[2];
     MBNodeSetParent((void *)((Player *)obj)->node, (void *)parent);
-    CopyMat4(unitmat, *(void **)(obj + 0x74));
-    *(f32 *)(*(u8 **)(obj + 0x74) + 0x30) = pos[0];
-    *(f32 *)(*(u8 **)(obj + 0x74) + 0x34) = pos[1];
-    *(f32 *)(*(u8 **)(obj + 0x74) + 0x38) = pos[2];
+    CopyMat4(unitmat, *(void **)(obj + offsetof(Player, node)));
+    *(f32 *)(*(u8 **)(obj + offsetof(Player, node)) + 0x30) = pos[0];
+    *(f32 *)(*(u8 **)(obj + offsetof(Player, node)) + 0x34) = pos[1];
+    *(f32 *)(*(u8 **)(obj + offsetof(Player, node)) + 0x38) = pos[2];
     GetObjWorldMat((OBJGRP*)((Player *)obj)->mat, ((Player *)obj)->anchor_fwd, ((Player *)obj)->anchor_pos);
     ((Player *)obj)->hud_flags |= 0x20;
 }
@@ -717,8 +774,8 @@ void PlayerSetGrabbed(Player *pp, void *node, f32 *offset) {
     if (offset == NULL) {
         offset = zerovector;
     }
-    Vec3f_Sub((Vec3f *)toffset, (Vec3f *)offset, (Vec3f *)(obj + 0x838));
-    attachToParentAt(obj, (s32)node, toffset);
+    Vec3f_Sub((Vec3f *)toffset, (Vec3f *)offset, (Vec3f *)(obj + offsetof(Player, anchor_pos)));
+    attachToParentAt(obj, (sptr)node, toffset);
     ((Player *)obj)->damagetype |= 0x4000;
 }
 
@@ -768,6 +825,12 @@ void WritePlayerInfo(s32 num) {
     s32 end;
     s32 idx;
     s32 unused[2];
+#ifdef PLATFORM_PC
+    PC_COLS(PC_COLS_PANEL);
+    if (game_mode == MG_MAPSCREEN && pc_loading_picture()) {
+        return;   /* it covers the panels, but their text would stand on it */
+    }
+#endif
 
     if ((game_mode & 0x8000) && exit_attract != 0) {
         return;
@@ -780,7 +843,7 @@ void WritePlayerInfo(s32 num) {
         end = num + 1;
     } else {
         start = 0;
-        end = 4;
+        end = MAX_PLAYERS;
     }
     p = &players[start];
     for (i = start; i < end; i++, p++) {
@@ -843,6 +906,14 @@ void show_crystals(Player *pp) {
         return;
     }
 
+#ifdef PLATFORM_PC
+    if (pc_cutscene()) {   /* found right before it: the count shows afterwards, for the time it has left */
+        if (skip_wave != 0 || quit_level != 0) {
+            pp->got_timer = 0.0f;   /* the level ends with it */
+        }
+        return;
+    }
+#endif
     if ((f64)pp->got_timer > 0.0) {
         i = pp->index;
         pp->got_timer = pp->got_timer - SPF;
@@ -902,11 +973,16 @@ void ShowRuneStones(void) {
 
     if (RuneDispTimer > 0 && optmenu_active == 0) {
         t = RuneDispTimer - vb_elapsed;
+#ifdef PLATFORM_PC
+        if (pc_cutscene()) {
+            t = RuneDispTimer;   /* the panels are not seen now */
+        }
+#endif
         RuneDispTimer = t;
         if (t < 0) {
             RuneDispTimer = 0;
         }
-        for (i = 0; i < 4; i++) {
+        for (i = 0; i < MAX_PLAYERS; i++) {
             p = (Player *)((u8 *)&players[i]);
             s = p->state;
             if (!(p->hud_flags2 & 2)) {
@@ -914,7 +990,12 @@ void ShowRuneStones(void) {
                 if (s == 1 || s == 2 || s == 4 || s == 5) {
                     for (j = 0; j < 8; j++) {
                         if (bkg_key[i][j] != NULL) {
+#ifdef PLATFORM_PC
+                            /* the bosses are bits 1 to 8; the original tests 0 to 7 and never shows the eighth key */
+                            s32 on = BitIsClear(p->save.stuff[p->character].shards, j + 1);
+#else
                             s32 on = BitIsClear(p->save.stuff[p->character].shards, j);
+#endif
                             MBBlitSetHide(bkg_key[i][j], on);
                         }
                     }
@@ -935,7 +1016,7 @@ void ShowRuneStones(void) {
         s32 k;
         s32 n;
 
-        for (k = 0; k < 4; k++) {
+        for (k = 0; k < MAX_PLAYERS; k++) {
             for (n = 0; n < 8; n++) {
                 if (bkg_key[k][n] != NULL) {
                     MBBlitSetHide(bkg_key[k][n], 1);
@@ -956,6 +1037,136 @@ static inline void hide_power_meterCopy(s32 idx) {
     }
 }
 
+#ifdef PLATFORM_PC
+/* a status panel's coin or heart, in the normal or the compact panel */
+static void pc_panel_place(MBBlit *blit, s32 left, s32 x, s32 y, s32 size, s32 cx, s32 cy, s32 csize) {
+    s32 compact = pc_cols_compact();
+    /* the compact places are given in the narrow panel; PC_COLS_PANEL narrows what it draws, and keeps an icon's size */
+    MBBlitSetPos(blit, left + (compact ? (cx + csize / 2) * 128 / PC_PANEL_W - csize / 2 : x), compact ? cy : y, 63990.0f);
+    MBBlitSetSize(blit, compact ? csize : size, compact ? csize : size);
+}
+
+/* a line of a panel whose hero has fallen, after its button (tex -1: none) */
+static void pc_panel_line(s32 num, s32 y, s32 tex, char *text) {
+    s32 x = box_lx[num] + 6;
+    f32 scale = 1.2f, wide;
+    if (pc_cutscene()) {
+        return;
+    }
+    if (!pc_cols_compact()) {
+        if (tex != -1) {
+            MBNewTempBlit(tex, x, y - 4, 0xE, 0xE)->prompt_player = num + 1;
+            x += 0xE;
+        }
+        DrawTextScaled(x, y, 1, 0xFFFFFF, scale, text);
+        return;
+    }
+    PC_COLS(PC_COLS_COMPACT);
+    x -= 1;
+    if (tex != -1) {
+        MBNewTempBlit(tex, x, y - 3, 11, 11)->prompt_player = num + 1;
+        x += 12;
+    }
+    wide = FontStringWidth(text, 1, scale);
+    if (wide > box_lx[num] + 92 - x) {
+        scale *= (box_lx[num] + 92 - x) / wide;
+    }
+    DrawTextScaled(x, y, 1, 0xFFFFFF, scale, text);
+}
+
+/* latejoin.c: a line in the panel of a new player who picks a hero; without a button it stands in the middle */
+void pc_late_panel(int num, int y, int icon, u32 color, const char *text) {
+    s32 compact = pc_cols_compact();
+    s32 room = compact ? 86 : 116, size = compact ? 11 : 14;
+    s32 left = icon != -1 ? size + 1 : 0;
+    f32 scale = 1.2f, wide = FontStringWidth((char *)text, 1, scale);
+    PC_COLS(compact ? PC_COLS_COMPACT : PC_COLS_PANEL);
+    if (pc_cutscene()) {
+        return;
+    }
+    if (wide > room - left) {
+        scale *= (room - left) / wide;
+    }
+    if (icon != -1) {
+        MBNewTempBlit(icon, box_lx[num] + 5, y - (compact ? 3 : 4), size, size)->prompt_player = num + 1;   /* their own device's button */
+        DrawTextScaled(box_lx[num] + 5 + left, y, 1, color, scale, (char *)text);
+    } else {
+        DrawTextScaled(-(compact ? box_lx[num] + PC_PANEL_W / 2 : box_cx[num]), y, 1, color, scale, (char *)text);
+    }
+}
+/* latejoin.c: a name being picked there. It starts and is sized as if every letter were `widest`, so it stands still while its
+   letters change */
+void pc_late_entry(int num, int y, u32 color, const char *text, const char *widest) {
+    s32 compact = pc_cols_compact();
+    s32 room = compact ? 86 : 116;
+    f32 scale = 1.2f, wide = FontStringWidth((char *)widest, 1, scale);
+    PC_COLS(compact ? PC_COLS_COMPACT : PC_COLS_PANEL);
+    if (pc_cutscene()) {
+        return;
+    }
+    if (wide > room) {
+        scale *= room / wide;
+        wide = room;
+    }
+    DrawTextScaled((compact ? box_lx[num] + PC_PANEL_W / 2 : box_cx[num]) - (s32)(wide / 2), y, 1, color, scale, (char *)text);
+}
+/* net_game.c: the panel of another PC's player whose hero is not here: who it is and what they do; color -1: not known */
+void pc_away_panel(int num, int color, const char *name, const char *what) {
+    s32 compact = pc_cols_compact();
+    s32 mid = compact ? box_lx[num] + PC_PANEL_W / 2 : box_cx[num];
+    f32 scale = compact ? 0.6f : 0.667f, room = compact ? 84.0f : 114.0f, wide, oldz;
+    PC_COLS(compact ? PC_COLS_COMPACT : PC_COLS_PANEL);
+    if (PlayerWindowsHidden != 0) {
+        return;
+    }
+    oldz = MBSetFontZ(63990.0f);
+    wide = FontStringWidth((char *)name, 7, scale);
+    if (wide > room) {
+        scale *= room / wide;
+    }
+    DrawTextScaled(-mid, 0x14C, 7, color < 0 ? 0xFFFFFF : player_pal[color & (NUM_COLORS - 1)], scale, (char *)name);
+    scale = 1.2f;
+    wide = FontStringWidth((char *)what, 1, scale);
+    if (wide > room) {
+        scale *= room / wide;
+    }
+    DrawTextScaled(-mid, 0x161, 1, 0xD0D0D0, scale, (char *)what);
+    MBSetFontZ(oldz);
+}
+u32 pc_late_color(int color) { return player_pal[color & (NUM_COLORS - 1)]; }
+
+static void pc_panel_name(s32 num, u32 color, char *name) {
+    if (pc_cols_compact()) {
+        f32 scale = 0.6f, wide = FontStringWidth(name, 7, 0.6f);
+        PC_COLS(PC_COLS_COMPACT);
+        if (wide > 84.0f) {
+            scale *= 84.0f / wide;
+        }
+        DrawTextScaled(-(box_lx[num] + PC_PANEL_W / 2), 0x154, 7, color, scale, name);
+    } else {
+        DrawTextScaled(-box_cx[num], 0x153, 7, color, 0.667f, name);
+    }
+}
+
+/* keys and potions beside the level */
+static void pc_compact_counts(s32 num, u32 color) {
+    Player *p = &players[num];
+    s32 x = box_lx[num];
+    char text[16];
+    PC_COLS(PC_COLS_COMPACT);
+    if (p->keys > 0) {
+        MBBlitSetZ(MBNewTempBlit(key_blit_idx, x + 5, 0x145, 14, 14), 64000.0f);
+        sprintf(text, "%d", p->keys);
+        DrawTextScaled(x + 19, 0x148, 4, color, 0.65f, text);
+    }
+    if (p->numpotions > 0) {
+        MBBlitSetZ(MBNewTempBlit((s32)potion_blit_idx[p->potion_type[p->numpotions - 1]], x + 77, 0x145, 14, 14), 64000.0f);
+        sprintf(text, "%d", p->numpotions);
+        DrawTextScaled(x + 77 - (s32)FontStringWidth(text, 4, 0.65f), 0x148, 4, color, 0.65f, text);
+    }
+}
+#endif
+
 void write_health_and_items(s32 num) {
     Player *p = &players[num];
     s32 hidename = 0;
@@ -972,19 +1183,51 @@ void write_health_and_items(s32 num) {
     if (menu_on != 0 || Options.showpos != 0) {
         hidename = 1;
     }
+#ifdef PLATFORM_PC
+    {
+        const char *fallen; /* co-op Revive: the hero can come back here; B still quits, A is not needed */
+        const char *play;
+        if (game_mode == 0x4010 && p->state == 0xB && pc_spectate_text(num, &fallen, &play)) {
+            hidename = 1;
+            pc_late_panel(num, 0x150, -1, player_pal[p->class_id], fallen);
+            pc_late_panel(num, 0x164, button_x_tex, 0xFFFFFF, play);
+            timer = 0;
+        } else if (game_mode == 0x4010 && p->state == 0xB && coop_fallen_text(num, &fallen)) {
+            hidename = 1;
+            pc_panel_line(num, 0x150, -1, (char *)fallen);
+            if (p->motion_state == 1) {
+                pc_panel_line(num, 0x164, button_tri_tex, "Quit Game");
+            }
+            timer = 0;
+        } else
+#endif
     if (game_mode == 0x4010 && NumLivePlayers > 0 && p->state == 0xB && p->motion_state == 1) {
         hidename = 1;
+#ifdef PLATFORM_PC
+        pc_panel_line(num, 0x150, button_x_tex, "Wait In Tower");
+        pc_panel_line(num, 0x164, button_tri_tex, "Quit Game");
+#else
         x = box_lx[num] + 6;
         MBNewTempBlit(button_x_tex, x, 0x14C, 0xE, 0xE);
         MBNewTempBlit(button_tri_tex, x, 0x160, 0xE, 0xE);
         DrawTextScaled(x + 0xE, 0x150, 1, 0xFFFFFF, 1.2f, "Wait In Tower");
         DrawTextScaled(x + 0xE, 0x164, 1, 0xFFFFFF, 1.2f, "Quit Game");
+#endif
         timer = 0;
     }
+#ifdef PLATFORM_PC
+    }
+#endif
     if ((p->state == 5 || p->state == 0xB) && game_mode != 0x400D && game_mode != 0x4013 && game_mode != 0x4017 && hidename == 0) {
         hidename = 1;
         setup_player_display(num);
         if (p->state == 0xB) {
+#ifdef PLATFORM_PC
+            if (pc_cols_compact()) {
+                PC_COLS(PC_COLS_COMPACT);
+                DrawTextScaled(-(box_lx[num] + PC_PANEL_W / 2), 0x154, 1, color, 1.2f, "IN TOWER");
+            } else
+#endif
             DrawTextScaled(-box_cx[num], 0x154, 1, color, 1.2f, "IN TOWER");
         } else {
             hidename = 0;
@@ -993,26 +1236,53 @@ void write_health_and_items(s32 num) {
     if (timer != 0 && PlayerWindowsHidden == 0) {
         write_gold(num, 1);
         if (bkg_blit[num][5] != NULL) {
+#ifdef PLATFORM_PC
+            if (p->health > 9999.0 + rewards_health(num)) {
+                p->health = 9999.0f + rewards_health(num);
+            }
+#else
             if (p->health > 9999.0) {
                 p->health = 9999.0f;
             }
+#endif
             sprintf(time, "%d", (s32)p->health);
+#ifdef PLATFORM_PC
+            pc_panel_place(bkg_blit[num][5], box_lx[num], 0x3D, 0x165, 0x14, 45, 0x168, 14);
+            if (pc_cols_compact()) {
+                s32 five = p->health >= 10000.0f;   /* a digit more, beside the heart */
+                f32 size = five ? 0.75f : 0.9f;
+                PC_COLS(PC_COLS_COMPACT);
+                DrawTextScaled(box_lx[num] + 92 - (s32)FontStringWidth(time, 4, size), five ? 0x169 : 0x168, 4, player_pal[p->class_id], size, time);
+            } else if (p->health >= 10000.0f) {   /* a digit more, beside the heart */
+                DrawTextScaled(box_lx[num] + 0x74 - (s32)FontStringWidth(time, 4, 0.8f), 0x169, 4, player_pal[p->class_id], 0.8f, time);
+            } else
+#endif
             DrawText(box_lx[num] + 0x74 - FontStringWidth(time, 4, 1.0f), 0x167, 4, player_pal[p->class_id], time);
             MBBlitSetHide(bkg_blit[num][5], 0);
         }
     } else {
         write_gold(num, 0);
         if (bkg_blit[num][5] != NULL) {
+#ifdef PLATFORM_PC
+            if (p->health > 9999.0 + rewards_health(num)) {
+                p->health = 9999.0f + rewards_health(num);
+            }
+#else
             if (p->health > 9999.0) {
                 p->health = 9999.0f;
             }
+#endif
             MBBlitSetHide(bkg_blit[num][5], 1);
         }
     }
     switch (p->display_mode) {
     case 6:
         if (hidename == 0) {
+#ifdef PLATFORM_PC
+            pc_panel_name(num, color, (char *)net_shown_name(num));
+#else
             DrawTextScaled(-box_cx[num], 0x153, 7, color, 0.667f, p->save.name);
+#endif
         }
         break;
     case 1:
@@ -1027,10 +1297,20 @@ void write_health_and_items(s32 num) {
         }
     case 5:
         if (hidename == 0) {
+#ifdef PLATFORM_PC
+            pc_panel_name(num, color, (char *)net_shown_name(num));
+#else
             DrawTextScaled(-box_cx[num], 0x153, 7, color, 0.667f, p->save.name);
+#endif
         }
         if (menu_on != 0 || hidename == 0) {
             sprintf(tbuf, "LV %d", p->level);
+#ifdef PLATFORM_PC
+            if (pc_cols_compact()) {
+                PC_COLS(PC_COLS_COMPACT);
+                DrawText(-(box_lx[num] + PC_PANEL_W / 2), 0x146, 1, 0xFFFFFF, tbuf);
+            } else
+#endif
             DrawText(-box_cx[num], 0x146, 1, 0xFFFFFF, tbuf);
         }
         break;
@@ -1040,6 +1320,11 @@ void write_health_and_items(s32 num) {
         break;
     }
     if (p->state != 2 && p->display_mode != 0 && PlayerWindowsHidden == 0) {
+#ifdef PLATFORM_PC
+        if (pc_cols_compact()) {
+            pc_compact_counts(num, color);
+        } else {
+#endif
         if (p->keys > 0) {
             MBBlitSetZ(MBNewTempBlit(key_blit_idx, box_lx[num] + 8, 0x143, -1, -1), 64000.0f);
             sprintf(tbuf, "%d", p->keys);
@@ -1048,8 +1333,16 @@ void write_health_and_items(s32 num) {
         if (p->numpotions > 0) {
             MBBlitSetZ(MBNewTempBlit((s32)potion_blit_idx[p->potion_type[p->numpotions - 1]], box_lx[num] + 0x66, 0x143, -1, -1), 64000.0f);
             sprintf(tbuf, "%d", p->numpotions);
+#ifdef PLATFORM_PC
+            if (p->numpotions > 9) {
+                DrawTextScaled(box_lx[num] + 0x66 - (s32)FontStringWidth(tbuf, 4, 0.8f), 0x147, 4, color, 0.8f, tbuf);
+            } else
+#endif
             DrawTextScaled(box_lx[num] + 0x5C, 0x147, 4, color, 0.8f, tbuf);
         }
+#ifdef PLATFORM_PC
+        }
+#endif
     }
     if (p->health > 0.0f && full_screen_inventory_up == 0) {
         if (game_mode == 0x4010 && p->quest_state != 0 && CurWorld != 0xD) {
@@ -1129,6 +1422,13 @@ void write_gold(s32 i, s32 show) {
         }
         if (show != 0) {
             sprintf(tbuf, "%d", p->gold);
+#ifdef PLATFORM_PC
+            pc_panel_place(bkg_blit[i][4], box_lx[i], 6, 0x165, 0x14, 4, 0x169, 12);
+            if (pc_cols_compact()) {
+                PC_COLS(PC_COLS_COMPACT);
+                DrawTextScaled(box_lx[i] + 44 - (s32)FontStringWidth(tbuf, 4, 0.65f), 0x16B, 4, player_pal[p->class_id], 0.65f, tbuf);
+            } else
+#endif
             DrawText(box_lx[i] + 0x3C - FontStringWidth(tbuf, 4, 1.0f), 0x167, 4,
                         player_pal[p->class_id], tbuf);
             MBBlitSetHide((void *)*h, 0);
@@ -1293,6 +1593,9 @@ void setup_player_display(s32 num) {
     // an 8-byte conversion slot in the frame (without one: 112 -> 104 bytes).
     f32 dead0 = (f32)x;
     f32 dead1 = (f32)cidx;
+#ifdef PLATFORM_PC
+    PC_COLS(PC_COLS_PANEL);
+#endif
 
     del_player_blits(num);
     alttype = p->character;
@@ -1363,7 +1666,7 @@ s32 get_display_mode(s32 player) {
         if (game_mode == 0x4012) {
             return 5;
         }
-        if ((u32)p->node != 0) {
+        if ((uptr)p->node != 0) {
             return 1;
         }
         return 1;
@@ -1428,7 +1731,7 @@ static void SetPlayerLevel(Player* pp, f32 lv) {
 static inline s32 levelDeltaExpPercent(u8 *p) {
     s32 time;
     if (((Player *)p)->level <= 60) {
-        time = (*(s32 *)(p + 0x3324) - 1) * 60 + 1000;
+        time = (*(s32 *)(p + offsetof(Player, level)) - 1) * 60 + 1000;
     } else {
         time = 4600;
     }
@@ -1460,24 +1763,40 @@ s32 AddExp(s32 player, s32 xp, s32 close) {
             value *= 5.0;
         }
     }
+#ifdef PLATFORM_PC
+    result = ModifyExp(p, close == -2 ? value : rewards_xp(player, value));
+#else
     result = ModifyExp(p, value);
+#endif
     if (close == 1) {
         if (((Player *)p)->attack_type < 11) {
+#ifdef PLATFORM_PC
+            ((Player *)p)->power_target += 0.025 * (f32)value * rewards_turbo(player);
+#else
             ((Player *)p)->power_target += 0.025 * (f32)value;
+#endif
         }
         if (((Player *)p)->power_target > 100.0) {
-            *(f32 *)(p + 0x828) = 100.0f;
+            *(f32 *)(p + offsetof(Player, power_target)) = 100.0f;
         }
     }
     if (result != 0) {
         if (value < 0) {
+#ifdef PLATFORM_PC
+            if (net_voice(player, NET_VOICE_LOST, 0))
+#endif
             AudioGainedLevel(player, -1);
         } else if (value > 0) {
-            NewHelp(0x22, player, p + 0x54);
+            NewHelp(0x22, player, p + offsetof(Player, col_pos));
             SfxSetParent(StartLevelUpFX(0, ((Player *)p)->class_id), (void *)((Player *)p)->node);
             ((Player *)p)->health += 100.0;
         }
     }
+#ifdef PLATFORM_PC
+    if (close >= 0 && ((Player *)p)->grab_partner != NULL && net_combo_xp(player, ((Player *)p)->grab_partner->index, value)) {
+        return result;   /* online: the partner's own PC gives them their part */
+    }
+#endif
     if (close >= 0 && ((Player *)p)->grab_partner != NULL) {
         AddExp(*(s32 *)((Player *)p)->grab_partner, value, -1);
     }
@@ -1500,7 +1819,7 @@ static inline s32 LevelToExpCopy(s32 level) {
  * power_target by offset. Each of the three as a field changes the code; all
  * three make AddExp 2 and ModifyExp 3 instructions longer. */
 static inline s32 getLevel(u8 *p) {
-    s32 level = *(s32 *)(p + 0x3324);
+    s32 level = *(s32 *)(p + offsetof(Player, level));
     return level;
 }
 
@@ -1510,22 +1829,27 @@ s32 ModifyExp(u8 *pp, s32 xp) {
     s32 level;
 
     ((Player *)pp)->exp += xp;
-    if (*(s32 *)(pp + 0x1EC0) < 0) {
-        *(s32 *)(pp + 0x1EC0) = 0;
+#ifdef PLATFORM_PC
+    if (((Player *)pp)->exp > 1000000000) {
+        ((Player *)pp)->exp = 1000000000;   /* far beyond level 99; more would run over */
+    }
+#endif
+    if (*(s32 *)(pp + offsetof(Player, exp)) < 0) {
+        *(s32 *)(pp + offsetof(Player, exp)) = 0;
     }
     if (xp > 0) {
-        for (next = LevelToExpCopy(getLevel(pp) + 1); *(s32 *)(pp + 0x1EC0) >= next && ((Player *)pp)->level < 99; next = LevelToExpCopy(getLevel(pp) + 1)) {
+        for (next = LevelToExpCopy(getLevel(pp) + 1); *(s32 *)(pp + offsetof(Player, exp)) >= next && ((Player *)pp)->level < 99; next = LevelToExpCopy(getLevel(pp) + 1)) {
             result = 1;
-            *(s32 *)(pp + 0x3324) += 1;
+            *(s32 *)(pp + offsetof(Player, level)) += 1;
             PlayerUpdateAtts((void *)pp, ((Player *)pp)->character, 0);
         }
     } else if (xp < 0) {
         while ((level = ((Player *)pp)->level) > 1) {
-            if (*(s32 *)(pp + 0x1EC0) >= LevelToExpCopy(level)) {
+            if (*(s32 *)(pp + offsetof(Player, exp)) >= LevelToExpCopy(level)) {
                 break;
             }
             result = -1;
-            *(s32 *)(pp + 0x3324) -= 1;
+            *(s32 *)(pp + offsetof(Player, level)) -= 1;
             PlayerUpdateAtts((void *)pp, ((Player *)pp)->character, 0);
         }
     }
@@ -1575,8 +1899,8 @@ static inline void leadByVelocity(MagicVec3 *dst, MagicVec3 *vel) {
     dst->z = 2.0 * vel->z + dst->z;
 }
 
-static inline s32 effectNode(s32 idx) {
-    return (s32)Effects[idx].node;
+static inline sptr effectNode(s32 idx) {
+    return (sptr)Effects[idx].node;
 }
 
 
@@ -1609,6 +1933,12 @@ void start_magic(f32 rangemod, s32 num, f32 *pos, u32 dmgtype, s32 type) {
         dmgmul = 0.8f;
         range = 20.0 * rangemod;
     }
+#ifdef PLATFORM_PC
+    if (num >= 0) {
+        range *= rewards_range(num);
+        tm_magic(pos);
+    }
+#endif
     chan = dmgtype & 0xF;
     if ((dmgtype & 0xF) == 0) {
         chan = randpottype++ % 4 + 1;
@@ -1658,13 +1988,13 @@ void start_magic(f32 rangemod, s32 num, f32 *pos, u32 dmgtype, s32 type) {
 static inline s32 advance_ok(s32 me) {
     s32 j;
 
-    for (j = 0; j < 4; j++) {
+    for (j = 0; j < MAX_PLAYERS; j++) {
         s32 state;
         if (me != j && (state = PT(j)->state) != 0 && state != 2 && state != 3) {
             break;
         }
     }
-    if (j >= 4) {
+    if (j >= MAX_PLAYERS) {
         return 0;
     }
     return -1;
@@ -1674,6 +2004,16 @@ static inline s32 advance_ok(s32 me) {
  * MBWorldToScreen writes a vec4, and it is declared before name: screen[3],
  * or name declared first, fails the build. */
 static inline void WriteName(Player* p) {
+#ifdef PLATFORM_PC
+    const char *shown = net_shown_name(p->index);
+    char name[12];
+    s32 j;
+
+    for (j = 0; shown[j] != 0; j++) {
+        name[j] = shown[j] == '_' ? ' ' : shown[j];
+    }
+    name[j] = 0;
+#else
     f32 screen[4];
     char name[8];
     s32 j;
@@ -1685,9 +2025,14 @@ static inline void WriteName(Player* p) {
         }
     }
     name[6] = 0;
+#endif
+#ifdef PLATFORM_PC
+    pc_draw_world_label((OBJGRP*)p->mat, p->anchor_pos, NULL, 0, 0.0f, 7, 0.5f, name, 0);
+#else
     MBWorldToScreen(screen, p->col_pos);
     DrawTextScaled(-(s32)screen[0], (s32)screen[1], 7,
                       0xFFFFFF, 0.5f, name);
+#endif
 }
 
 /* Xbox PLAYER.OBJ anybody_playing (0x31 bytes, no GC symbol): 1 if any
@@ -1700,7 +2045,7 @@ static inline s32 anybody_playing(void) {
     s32 j;
     Player* q;
 
-    for (j = 0, q = PT(0); j < 4; j++, q++) {
+    for (j = 0, q = PT(0); j < MAX_PLAYERS; j++, q++) {
         s32 st = q->state;
 
         if (st == 1 || st == 8) {
@@ -1751,9 +2096,9 @@ static inline BOOL PlayerSelectingCopy(s32 idx) {
 static inline void UpdatePlayerWorldMatCopy(Player *pp, s32 offsets) {
     u8 *obj = (u8 *)pp;
     if (!(((Player *)obj)->hud_flags & 0x20)) {
-        UpdateObjWorldMat((OBJGRP*)(obj + 0x14));
+        UpdateObjWorldMat((OBJGRP*)(obj + offsetof(Player, mat)));
         if (offsets != 0) {
-            UpdateObjOffsets((OBJGRP*)(obj + 0x14), ((Player *)obj)->anchor_fwd, ((Player *)obj)->anchor_pos);
+            UpdateObjOffsets((OBJGRP*)(obj + offsetof(Player, mat)), ((Player *)obj)->anchor_fwd, ((Player *)obj)->anchor_pos);
         }
     }
 }
@@ -1819,7 +2164,7 @@ s32 do_players(void) {
     if (game_mode != MG_SHOP && game_mode != MG_WORLD_SELECT && game_mode != MG_MAPSCREEN &&
         game_mode != MG_STATS) {
         DoHelp();
-        for (i = 0, p = PT(0); i < 4; i++, p++) {
+        for (i = 0, p = PT(0); i < MAX_PLAYERS; i++, p++) {
             if (p->state != 0) {
                 if (!PlayerSelectingCopy(i)) {
                     GetObjWorldMat((OBJGRP*)p->mat, p->anchor_fwd, p->anchor_pos);
@@ -1835,12 +2180,26 @@ s32 do_players(void) {
             }
         }
         if (paused | help) {
+#ifdef PLATFORM_PC
+            if (net_paused() && game_mode == MG_PLAY) {   /* the others paused: who has fallen can still leave (case 0xB below) */
+                for (i = 0, p = PT(0); i < MAX_PLAYERS; i++, p++) {
+                    if (p->state == 0xB && p->motion_state == 1 && !net_remote(i)) {
+                        if (PlayerControl[i].edges & 0x8000000) {
+                            inactivate_player(i);
+                        }
+                        if (PlayerControl[i].edges & 0x2000000) {
+                            p->motion_state = 0;
+                        }
+                    }
+                }
+            }
+#endif
             WritePlayerInfo(-1);
             return 0;
         }
         if (trig_cam_active == 1) {
             WritePlayerInfo(-1);
-            for (k = 0, p = PT(0); k < 4; k++, p++) {
+            for (k = 0, p = PT(0); k < MAX_PLAYERS; k++, p++) {
                 p->atree.animinfo.starttime = p->atree.animinfo.starttime + SPF;
             }
             return 0;
@@ -1850,7 +2209,7 @@ s32 do_players(void) {
         }
         if (cam_wait != 0) {
             if (start_of_stage != 0) {
-                for (m = 0, r = PT(0); m < 4; m++, r++) {
+                for (m = 0, r = PT(0); m < MAX_PLAYERS; m++, r++) {
                     if (r->come_to_see != 0) {
                         r->come_to_see = r->come_to_see - 1;
                     }
@@ -1871,7 +2230,7 @@ s32 do_players(void) {
         }
         if (start_of_stage == 0 || skip_wave != 0 || quit_level != 0) {
             someone_wants_to_exit = 0;
-            for (i = 0, q = PT(0); i < 4; i++, q++) {
+            for (i = 0, q = PT(0); i < MAX_PLAYERS; i++, q++) {
                 f32 maxspeed;
                 f32 len;
 
@@ -1909,13 +2268,16 @@ s32 do_players(void) {
             PreCamOK = 1;
             TargetOffScreen = 0;
             nextwave = all_players_go_to_same_level();
+#ifdef PLATFORM_PC
+            nextwave = trials_leave(net_next_level(nextwave));   /* the random portal: the level it leads to */
+#endif
             if (!(AuxLevels & 4)) {
                 xyprintf(2, 2, "TRANSMITTER: CT=%02X, C1=%02X, C2=%02X, RATIO=%4.2f",
                                  current_transmitter, transmitter1, transmitter2, current_ratio);
             }
         }
     }
-    for (i = 0, p = PT(0); i < 4; i++, p++) {
+    for (i = 0, p = PT(0); i < MAX_PLAYERS; i++, p++) {
         /* `least_healthy` round-trips through it_idx here. The copies emit no code
          * (least_healthy and it_idx both live in r19), but they change register
          * allocation: dropping the second copy, or both with do_weakening
@@ -1934,7 +2296,10 @@ s32 do_players(void) {
             p->scrnHY = 2000.0f;
         }
     }
-    for (i = 0, r = PT(0); i < 4; i++, r++) {
+#ifdef PLATFORM_PC
+    coop_frame();
+#endif
+    for (i = 0, r = PT(0); i < MAX_PLAYERS; i++, r++) {
         if (game_mode == MG_PLAYER_SELECT || game_mode == MG_MAPSCREEN) {
             continue;
         }
@@ -2057,7 +2422,7 @@ s32 do_players(void) {
 
                     r->intower = 1;
                     r->save.stats[r->character].total_playtime +=
-                        (f32)vb_elapsed;
+                        (f32)VB_SMOOTH(vb_elapsed);
                     if (level_data->flags & 8) {
                         tpos[0] = r->col_pos[0];
                         tpos[1] = r->col_pos[1];
@@ -2113,6 +2478,11 @@ s32 do_players(void) {
                 }
                 PlayerMotion(r);
                 if (r->fall_time > 0.0 && Time > r->fall_time + 2.0) {
+#ifdef PLATFORM_PC
+                    if (r->fall_frames >= 0x1E && !net_voice(i, NET_VOICE_BRAVE, r->fall_frames >= 0x2D)) {
+                        r->fall_frames = 0;   /* their own PC counts */
+                    }
+#endif
                     if (r->fall_frames >= 0x2D) {
                         AudioSuchBravery(i);
                     } else if (r->fall_frames >= 0x1E) {
@@ -2204,25 +2574,37 @@ s32 do_players(void) {
     }
     if (game_mode != MG_PLAYER_SELECT && game_mode != MG_WORLD_SELECT && game_mode != MG_SHOP &&
         game_mode != MG_MAPSCREEN && game_mode != MG_STATS) {
-        for (i = 0, p = PT(0); i < 4; i++, p++) {
+        for (i = 0, p = PT(0); i < MAX_PLAYERS; i++, p++) {
             if (p->state != 0 && (p->hud_flags & 1)) {
                 UpdatePlayerWorldMatCopy(p, 0);
             }
         }
     }
-    j = firstgetidx++ % 4;
-    for (i = 0; i < 4; i++) {
-        s32 k = (j + i) % 4;
+#ifdef PLATFORM_PC
+    for (i = 0; i < MAX_PLAYERS; i++) {
+        net_puppet_grabs(PT(i));   /* online: what another PC's hero touches is taken there */
+    }
+#endif
+    j = firstgetidx++ % MAX_PLAYERS;
+    for (i = 0; i < MAX_PLAYERS; i++) {
+        s32 k = (j + i) % MAX_PLAYERS;
         Player* speaker = PT(k);
 
         speakerCopy = speaker;
         if (speaker->speech_req != NULL) {
             if (speaker->state == 1 && game_mode == MG_PLAY) {
+#ifdef PLATFORM_PC
+                s32 before = ((Item*)speaker->speech_req)->data.powerup.value;
+                s32* what = speaker->speech_req;
+#endif
                 GrabPowerup(speaker, (Item*)speakerCopy->speech_req);
+#ifdef PLATFORM_PC
+                net_grabbed((Item*)what, k, before);
+#endif
                 {
                     s32 peer;
 
-                    for (peer = 0; peer < 4; peer++) {
+                    for (peer = 0; peer < MAX_PLAYERS; peer++) {
                         if (peer != k && PT(peer)->speech_req == speaker->speech_req) {
                             PT(peer)->speech_req = NULL;
                         }
@@ -2232,12 +2614,12 @@ s32 do_players(void) {
             speaker->speech_req = NULL;
         }
     }
-    for (i = 0, p = PT(0); i < 4; i++, p++) {
+    for (i = 0, p = PT(0); i < MAX_PLAYERS; i++, p++) {
         if ((p->state == 1 || p->state == 4) && p->idle_timer != 0) {
             break;
         }
     }
-    if (i < 4 && game_mode != MG_SHOP) {
+    if (i < MAX_PLAYERS && game_mode != MG_SHOP) {
         AudioExitAnim(0, PT(i)->col_pos);
     } else {
         AudioExitAnim(2, NULL);
@@ -2251,6 +2633,9 @@ s32 do_players(void) {
         do_got_it();
         DoTimestopSound();
     }
+#ifdef PLATFORM_PC
+    advance_flag = pc_spectate_ends(advance_flag);
+#endif
     return advance_flag;
 }
 #pragma pop
@@ -2266,7 +2651,11 @@ void PlayerProcessSkinFX(Player *pp) {
 
     if (0.0 != pp->ambientadd) {
         rate = pp->ambientadd;
+#ifdef PLATFORM_PC
+        pp->ambientadd *= __builtin_powf(0.9f, pc_frames30);   /* fades by time, as long at every frame rate */
+#else
         pp->ambientadd *= 0.9;
+#endif
         if (fabsf_inline(pp->ambientadd) < 0.05) {
             rate = pp->ambientadd = 0.0f;
         }
@@ -2337,6 +2726,9 @@ void do_exit(Player *pp, s32 wave) {
             pp->exit_dest = wave;
         }
         SetSkinFX(&pp->skinfx, TextureExit, 10, 1, 0.4f);
+#ifdef PLATFORM_PC
+        net_leaving(pp->exit_dest);
+#endif
     }
     if ((pp->timer_exit -= vb_elapsed) <= 0) {
         pp->timer_exit = 0;
@@ -2348,9 +2740,9 @@ void do_exit(Player *pp, s32 wave) {
         trans[0] = 0.0f;
         trans[1] = (-0.12f);
         trans[2] = 0.0f;
-        trans[0] *= vb_elapsed;
-        trans[1] *= vb_elapsed;
-        trans[2] *= vb_elapsed;
+        trans[0] *= VB_SMOOTH(vb_elapsed);
+        trans[1] *= VB_SMOOTH(vb_elapsed);
+        trans[2] *= VB_SMOOTH(vb_elapsed);
         pos = pp->pos;
         pos[0] += trans[0];
         pos[1] += trans[1];
@@ -2398,7 +2790,7 @@ s32 all_players_go_to_same_level(void) {
     if (ExitState < 0xE && skip_wave == 0) {
         return 0;
     }
-    for (i = 0; i < 4; i++, p++) {
+    for (i = 0; i < MAX_PLAYERS; i++, p++) {
         s32 state = p->state;
         if (state == 1) {
             return 0;
@@ -2421,7 +2813,7 @@ s32 PlayerOnMovingObject(void) {
     if (game_mode != 0x4010) {
         return 0;
     }
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         Player *p = (players + i);
         if (p->state == 1) {
             worldobj *obj = p->floor_wobj;
@@ -2443,7 +2835,7 @@ s32 PlayerOnMovingObject(void) {
 BOOL OtherPlayerOnOtherMovingObject(s32 idx, worldobj *wobj0) {
     s32 i;
 
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         Player *p = (players + i);
         if (i != idx && p->state == 1) {
             worldobj *obj = p->floor_wobj;
@@ -2457,11 +2849,15 @@ BOOL OtherPlayerOnOtherMovingObject(s32 idx, worldobj *wobj0) {
 
 
 static inline f32 player_max_healthCopy(Player *p) {
+#ifdef PLATFORM_PC
+    f32 max = rewards_full_health(p);
+#else
     f32 max = 100.0 * (p->level - 1) + 500.0;
 
     if (max > 9999.0f) {
         max = 9999.0f;
     }
+#endif
     return max;
 }
 
@@ -2488,7 +2884,7 @@ void do_heal_players(f32 amount, Player *p, f32 (*mtx)[4]) {
 
         addHealthCapped(p, amount * scale);
         snd = 0x32;
-        for (i = 0; i < 4; i++) {
+        for (i = 0; i < MAX_PLAYERS; i++) {
             if (i != p->index) {
                 Player *q = (players + i);
 
@@ -2497,6 +2893,9 @@ void do_heal_players(f32 amount, Player *p, f32 (*mtx)[4]) {
                         /* the (void *) cast: q->health is reached through r3 = r26 + 7860;
                          * passing q typed stores at 7860(r26), one instruction less */
                         addHealthCapped((void *)q, 0.5 * (amount * scale));
+#ifdef PLATFORM_PC
+                        net_heal(p->index, i, 0.5 * (amount * scale));
+#endif
                     }
                 }
             }
@@ -2510,11 +2909,15 @@ void do_heal_players(f32 amount, Player *p, f32 (*mtx)[4]) {
 
 s32 heal_player(Player *pp, f32 amt) {
     Player *p = (Player *)((u8 *)pp);
+#ifdef PLATFORM_PC
+    f32 max = rewards_full_health(p);
+#else
     f32 max = 100.0 * (p->level - 1) + 500.0;
 
     if (max > 9999.0f) {
         max = 9999.0f;
     }
+#endif
     if (amt > 0.0f && p->health >= max) {
         return 0;
     }
@@ -2527,6 +2930,9 @@ s32 heal_player(Player *pp, f32 amt) {
 }
 
 f32 player_max_health(Player *pp) {
+#ifdef PLATFORM_PC
+    return rewards_full_health(pp);
+#else
     s32 n = pp->level - 1;
     f32 max = 100.0 * n + 500.0;
 
@@ -2534,6 +2940,7 @@ f32 player_max_health(Player *pp) {
         max = 9999.0f;
     }
     return max;
+#endif
 }
 
 
@@ -2562,6 +2969,14 @@ s32 damage_player(s32 player, f32 damage, s32 sound_flag, s32 type, f32 *damaged
     s32 oldInt;
     s32 newInt;
 
+#ifdef PLATFORM_PC
+    {   /* online: each PC hurts its own heroes */
+        s32 done = net_damage_player(player, damage, sound_flag, type, damagedir);
+        if (done != -2) {
+            return done;
+        }
+    }
+#endif
     if (p->state != 1) {
         return 0;
     }
@@ -2574,6 +2989,9 @@ s32 damage_player(s32 player, f32 damage, s32 sound_flag, s32 type, f32 *damaged
     if (!canBeDamaged(p)) {
         return 0;
     }
+#ifdef PLATFORM_PC
+    damage = trials_share(player, damage);   /* the random portal: the others take their part of it */
+#endif
     if (((s32 *)&Options)[0] >= 2) {
         mode = ((s32 *)&Options)[0];
     } else if (((s32 *)&Options)[0] >= 1 && (-1.0f) != damage) {
@@ -2588,6 +3006,11 @@ s32 damage_player(s32 player, f32 damage, s32 sound_flag, s32 type, f32 *damaged
         if (GoodWizard != 0) {
             return 0;
         }
+#ifdef PLATFORM_PC
+        if (BossIsDead != 0 && trials_rush()) {
+            return 0;   /* as while the wizard speaks */
+        }
+#endif
         if (BossType >= 0 && BossIndex >= 0 && enemies[BossIndex].state != 1) {
             return 0;
         }
@@ -2654,6 +3077,12 @@ s32 damage_player(s32 player, f32 damage, s32 sound_flag, s32 type, f32 *damaged
             }
         }
     } else {
+#ifdef PLATFORM_PC
+        if (damage > 0.0f) {
+            rewards_hurt(player);
+            coop_hurt(player, damage);
+        }
+#endif
         if (mode == 0 && !(type & 0x8000)) {
             p->health = old_health - damage;
         }
@@ -2771,7 +3200,7 @@ s32 player_can_be_damaged(Player *pp) {
     s32 curAction;
 
     curAction = pp->action;
-    if (((curAction >= 0x58) && (curAction <= 0x5A)) || (pp->attack_type >= 0xB) || (pp->hud_flags & 0x10) || ((u32) (u32)pp->grab_partner != 0U)) {
+    if (((curAction >= 0x58) && (curAction <= 0x5A)) || (pp->attack_type >= 0xB) || (pp->hud_flags & 0x10) || ((uptr) (uptr)pp->grab_partner != 0U)) {
         return 0;
     }
     return 1;
@@ -2794,7 +3223,7 @@ static inline void removeGotItBlit(void **pp) {
 static inline void clearPlayerGotIts(s32 idx) {
     s32 i;
 
-    for (i = 0; i < 24; i++) {
+    for (i = 0; i < GOT_ITS; i++) {
         if (idx == got_it[i].player) {
             got_it[i].state = 0;
             removeGotItBlit(&got_it[i].blit1);
@@ -2824,7 +3253,7 @@ void abort_player(s32 num) {
             if (seethru_atree[num].root != NULL) {
                 AtreeDelete(&seethru_atree[num]);
             }
-            MBTreeSetFlags((void *)((s32 *)seethru_frame)[num], 1, 0);
+            MBTreeSetFlags((void *)((sptr *)seethru_frame)[num], 1, 0);
             if (seethru_chest[num] != NULL && seethru_chest[num]->objgrp.node != NULL) {
                 MBNodeSetParent(seethru_chest[num]->objgrp.node, (mbnode *)seethru_parent[num]);
                 MBTreeSetAlpha(seethru_chest[num]->objgrp.node, 0, 1);
@@ -2895,7 +3324,7 @@ static inline void player_dies(s32 i) {
         seethru_chest[i]->objgrp.node->mat[3][2] = seethru_node[i]->mat[3][2];
     }
     seethru_chest[i] = NULL;
-    for (j = 0; j < 24; j++) {
+    for (j = 0; j < GOT_ITS; j++) {
         if (got_it[j].player == i) {
             got_it[j].state = 0;
             if (got_it[j].blit1 != NULL) {
@@ -2917,7 +3346,7 @@ static inline void player_dies(s32 i) {
                                     (p->keys == 1) ? "KEY" : "KEYRING",
                                     m);
             if (chest != NULL) {
-                chest[0x38] = p->keys;
+                chest[offsetof(Item, data.powerup.value) / 4] = p->keys;
             }
         }
     }
@@ -2932,15 +3361,32 @@ static inline void player_dies(s32 i) {
 }
 
 
+#ifdef PLATFORM_PC
+/* spectate.c: out of the level like a fallen hero, who may come back; nothing is dropped, and what they carry is with spectate.c */
+void pc_player_stow(int num) {
+    Player* p = PT(num);
+    p->state = 0xB;
+    p->motion_state = 0;
+    p->keys = 0;
+    player_dies(num);
+    memset(p->powerup_state, 0, sizeof p->powerup_state);
+    setup_player_display(num);
+}
+#endif
+
 static inline void restore_inactive_player(s32 i) {
     Player* p = PT(i);
     f32 cap;
 
     if (p->character == 2 && p->hidden_code == player_sumner_desc) {
+#ifdef PLATFORM_PC
+        cap = rewards_full_health(p);
+#else
         cap = 100.0 * (p->level - 1) + 500.0;
         if (cap > 9999.0f) {
             cap = 9999.0f;
         }
+#endif
         p->health = cap;
     } else {
         p->save = p->save_backup;
@@ -2960,11 +3406,17 @@ void kill_player(s32 num) {
         restore_inactive_player(num);
         return;
     }
+#ifdef PLATFORM_PC
+    if (!trials_rush())
+#endif
     PlayersSetWaveDied(num, CurWorld, CurLevel);
     p->state = 0xB;
     p->motion_state = 1;
     setup_player_display(num);
     p->health = 0.0f;
+#ifdef PLATFORM_PC
+    coop_player_killed(num);
+#endif
     if (p->node != NULL) {
         vec_copy(PlayerStartPos, p->pos);
         player_dies(num);
@@ -2989,7 +3441,7 @@ static inline void copyVec3Abort(f32* dst, f32* src) {
 static inline void clearPlayerGotItsAbort(s32 idx) {
     s32 i;
 
-    for (i = 0; i < 24; i++) {
+    for (i = 0; i < GOT_ITS; i++) {
         if (idx == got_it[i].player) {
             got_it[i].state = 0;
             removeGotItBlitAbort(&got_it[i].blit1);
@@ -3014,10 +3466,17 @@ static inline void clearPowerupsAbort(Player* p) {
     }
 }
 
+#ifdef PLATFORM_PC
+static void pc_autosave_waiting(s32 pidx);
+#endif
 void inactivate_player(s32 num) {
     Player* p = &players[num];
     f32 mtx[16];
 
+#ifdef PLATFORM_PC
+    net_combo_break(num);   /* a partner would go on hanging on this hero's hand */
+    pc_autosave_waiting(num);
+#endif
     p->intower = 0;
     p->state = 0;
     p->motion_state = 0;
@@ -3029,7 +3488,7 @@ void inactivate_player(s32 num) {
         if (seethru_atree[num].root != NULL) {
             AtreeDelete(&seethru_atree[num]);
         }
-        MBTreeSetFlags((void *)((s32 *)seethru_frame)[num], 1, 0);
+        MBTreeSetFlags((void *)((sptr *)seethru_frame)[num], 1, 0);
         if (seethru_chest[num] != NULL && seethru_chest[num]->objgrp.node != NULL) {
             MBNodeSetParent(seethru_chest[num]->objgrp.node, (mbnode *)seethru_parent[num]);
             MBTreeSetAlpha(seethru_chest[num]->objgrp.node, 0, 1);
@@ -3083,13 +3542,13 @@ void GetPlayerPos(s32 idx, f32 *pos) {
 /* Xbox PLAYER.OBJ clearDebugNode (0x40, no GC symbol; PDB `void (struct player *pp)`). */
 static inline void clearDebugNode(Player *pp) {
     if (pp->hand_node != NULL) {
-        MBPsysSetDebugNode((u32)pp->hand_node, 1);
+        MBPsysSetDebugNode((uptr)pp->hand_node, 1);
     }
     if (pp->lhand != NULL) {
-        MBPsysSetDebugNode((u32)pp->lhand, 1);
+        MBPsysSetDebugNode((uptr)pp->lhand, 1);
     }
     if (pp->weapon_node != NULL) {
-        MBPsysSetDebugNode((u32)pp->weapon_node, 1);
+        MBPsysSetDebugNode((uptr)pp->weapon_node, 1);
     }
 }
 
@@ -3217,6 +3676,12 @@ void new_player(s32 num) {
     p->motion_state = 0;
     p->save.saved = -1;
     p->sel_file_cursor = -1;
+#ifdef PLATFORM_PC
+    {
+        void pc_hero_file_forget(s32 pidx);
+        pc_hero_file_forget(num);
+    }
+#endif
     reset_sel_menu(num);
 }
 
@@ -3269,7 +3734,11 @@ void clear_player(s32 num, s32 clearsave) {
     s32 i;
 
     p->numpotions = 0;
+#ifdef PLATFORM_PC
+    for (i = 0; i < MOST_CARRIED; i++) {
+#else
     for (i = 0; i < 9; i++) {
+#endif
         p->potion_type[i] = i & 3;
     }
     if (DemoMode != 0) {
@@ -3286,6 +3755,9 @@ void clear_player(s32 num, s32 clearsave) {
     p->sel_file_cursor = -1;
     p->hidden_code = NULL;
     clearPlayerPowerups(p);
+#ifdef PLATFORM_PC
+    memset(p->powerup_state, 0, sizeof p->powerup_state);   /* the last hero's: what they had on is not on for the next */
+#endif
     p->npowerups = 0;
     p->flags = 0;
     p->level = 1;
@@ -3320,6 +3792,10 @@ s32 activate_player(s32 ii) {
         return 1;
     }
     load_player_geo(ii);
+#ifdef PLATFORM_PC
+    p->prev_state = 0;   /* the new model is hidden until do_players sees the state change; after a menu screen it was still 1
+                            from before, and the hero stayed invisible */
+#endif
     if (start_of_stage == 0) {
         PlayerAddPowerup(p, 9, 4, 0.0f, 5.0f);
     }
@@ -3327,7 +3803,7 @@ s32 activate_player(s32 ii) {
         enemies[i].skip_itemcol = 0;
     }
     if (end_of_stage != 0 || ExitState >= 10 || game_mode == 0x4016) {
-        for (i = 0; i < 4; i++) {
+        for (i = 0; i < MAX_PLAYERS; i++) {
             s32 state = players[i].state;
             if (end_of_stage != 0 || state == 5) {
                 if (state == 4 || state == 5) {
@@ -3350,7 +3826,7 @@ s32 activate_player(s32 ii) {
 /* load_player_geo's reset of the live gameplay fields (inline; its only caller). */
 static inline void ResetPlayerState(s32 i, Player* p) {
     s32 j;
-    s32 zero;
+    sptr zero;
     struct {
         f32 pad[1];
         f32 matrix[16];
@@ -3506,8 +3982,28 @@ void load_player_geo(s32 num) {
         SetPlayerLevel(cp, level_data->plevel);
     }
     ResetPlayerState(num, p);
+#ifdef PLATFORM_PC
+    p->prev_state = 0;   /* the new model is hidden until do_players sees the state change. A hero who was still playing (not on
+                            an exit) as a level ended all at once came into the next one with 1 here, and only their shadow was drawn */
+#endif
 }
 
+
+#ifdef PLATFORM_PC
+/* autosave: each hero has a save file: the one it was loaded from or last saved to, or for a new hero the
+   first free one (never another hero's); -1: none yet */
+static s32 pc_hero_file[MAX_PLAYERS] = {-1, -1, -1, -1, -1, -1, -1, -1};
+s32 pc_autosaving; /* message.c: no notice during an autosave (errors still ask) */
+void host_log(const char* fmt, ...);
+s32 pc_dir_count(void);
+SavedFileInfo *pc_dir_entry(s32 i);
+s32 pc_hero_file_free_for(s32 i, const char *name);
+void pc_pad_hero_binds_load(int port, int file);   /* port/sdk/pad.c: each hero's own controls */
+void pc_pad_hero_binds_save(int port, int file);
+void pc_pad_hero_binds_clear(int port);
+void pc_pad_hero_changed(int port);
+void online_profile_saved(int file, const char *name);   /* port/host/online.c */
+#endif
 
 s32 PlayerLoadSaveFile(s32 pidx, s32 file) {
     Player *p = &players[pidx];
@@ -3524,7 +4020,22 @@ s32 PlayerLoadSaveFile(s32 pidx, s32 file) {
     if (ret != 0 && check_prefs_loaded(p->sel_card_chan, p->sel_card_slot) != 0) {
         OptionsSetup();
     }
+#ifdef PLATFORM_PC
+    check_save(&p->save);
+    for (i = 0; i < 16; i++) {   /* saved while fallen (up to 1.0.0-beta3): without health the class would begin again at level 1 */
+        if (p->save.atts[i].exp > 1 && p->save.atts[i].health <= 0.0f) {
+            p->save.atts[i].health = 500.0f;
+        }
+    }
+#endif
     player_get_from_save(p, -1);
+#ifdef PLATFORM_PC
+    if (ret != 0) {
+        pc_hero_file[pidx] = file;
+        pc_pad_hero_binds_load(pidx, file);
+        trials_hero_load(pidx, file);
+    }
+#endif
     p->save.saved = 1;
     p->save_backup = p->save;
     for (i = 0; i < 0x100; i++) {
@@ -3537,19 +4048,493 @@ s32 PlayerLoadSaveFile(s32 pidx, s32 file) {
 s32 PlayerWriteSaveFile(s32 pidx, s32 file) {
     Player *p;
     s32 ret;
+#ifdef PLATFORM_PC
+    double host_seconds(void);
+    double t0;
+#endif
 
     p = &players[pidx];
     p->sel_file_cursor = file;
+#ifdef PLATFORM_PC
+    t0 = host_seconds();
+#endif
     player_store_in_save(p);
     do {
         ret = saveSave(p->sel_card_chan, p->sel_card_slot, p->sel_file_cursor, (SaveFileBlock *)&p->save, 0x1434);
+#ifdef PLATFORM_PC
+        if (ret == 0 && pc_autosaving) {
+            break;   /* a note says so (pc_autosave_told); the game goes on */
+        }
+#endif
         if (ret == 0 && !memCardErrorPrompt("Game save failed !!")) {
             break;
         }
     } while (ret == 0);
     p->save.saved = 1;
+#ifdef PLATFORM_PC
+    if (ret != 0) {
+        pc_hero_file[pidx] = file;
+        pc_pad_hero_binds_save(pidx, file);   /* a new hero's controls go with their first save */
+        trials_hero_save(pidx, file);
+    }
+    host_log("save: %.8s to file %d: %s, %.1f ms\n", p->save.name, (int)file, ret ? "ok" : "failed",
+             (host_seconds() - t0) * 1000.0);
+#endif
     return ret;
 }
+
+#ifdef PLATFORM_PC
+/* a new hero (character select) has no file yet */
+void pc_hero_file_forget(s32 pidx) {
+    if (pidx >= 0 && pidx < MAX_PLAYERS) {
+        pc_hero_file[pidx] = -1;
+        pc_pad_hero_binds_clear(pidx);
+        trials_hero_clear(pidx);
+    }
+}
+
+int pc_hero_file_of(int num) { return num >= 0 && num < MAX_PLAYERS ? pc_hero_file[num] : -1; }
+
+/* the Controls page changed this hero's mapping: kept with its save file at once (a new hero's goes with its
+   first save) */
+void pc_hero_binds_changed(s32 pidx) {
+    pc_pad_hero_changed(pidx);
+}
+
+/* the note about it, after every save (one for all heroes saved together) */
+static s32 pc_save_note;           /* 1 "Autosaved", 2 it failed: to be shown as soon as there is a picture for it */
+static double pc_save_note_until;
+static void pc_autosave_told(s32 ok) {
+    if (!ok || pc_save_note != 2) {
+        pc_save_note = ok ? 1 : 2;
+        pc_save_note_until = 0.0;
+    }
+}
+
+/* A level saves nothing until it is completed. From its start until then no autosave writes (pc_level_open); when everybody fell
+   or the level was given up, the heroes are again what they were before it, also without what an online match found in it. */
+static s32 pc_fallen_kept[MAX_PLAYERS];         /* fell in a level the others completed: p->save has what they earned there */
+static s32 pc_level_open;                       /* in a level, a secret one, or between a temple and the Skorne fight that belongs to it */
+static s32 pc_level_failed;                     /* the last level was not completed; until the next one or the tower begins */
+static PlayerSave pc_level_from[MAX_PLAYERS];   /* the heroes as the level began */
+void net_level_began(void);                     /* net_game.c */
+void net_level_failed(void);
+s32 pc_in_level(void) { return pc_level_open; }
+s32 pc_level_was_failed(void) { return pc_level_failed; }
+static s32 pc_boss_second(void)   /* the Skorne fight: whoever falls in it goes back to before the temple, as in the original */
+    { return (CurWorld == 5 || CurWorld == 6) && CurLevel == 1 && !trials_rush(); }
+
+/* a hero comes into a level that is already played (latejoin.c) */
+void pc_level_enter(s32 pidx) { pc_level_from[pidx] = players[pidx].save_backup; }
+
+static s32 pc_left_saved;   /* the host is gone and the heroes are saved as they were then: nothing more is written until the title menu */
+/* autosave: called as the tower starts, right after PlayerSaveState stored the hero, and by the functions below; writes the hero's own file at once, with no prompts (gamemain.c) */
+static void pc_autosave_now(s32 pidx) {
+    Player *p = &players[pidx];
+    s32 f = pc_hero_file[pidx], i, k, n;
+    if (p->state == 0 || p->save.name[0] == 0 || DemoMode != 0 || pc_level_open || pc_left_saved || net_remote(pidx) || vmu_exists() < 1) {
+        return;
+    }
+    if (((p->state == 8 || p->state == 0xB) && !pc_fallen_kept[pidx]) || p->health <= 0.0f) {
+        return;   /* fallen: what they keep is only known in the tower, and a class saved without health begins again at level 1 */
+    }
+    if (get_vmu_directory(p->sel_card_chan, p->sel_card_slot) < 0) {   /* the list of files is only read when the load or save menu opens */
+        host_log("autosave: player %d: the save list cannot be read\n", (int)pidx);
+        return;
+    }
+    if (f >= 0 && !pc_hero_file_free_for(f, p->save.name)) {
+        host_log("autosave: player %d: file %d holds another hero now, left alone\n", (int)pidx, (int)f);
+        f = -1;
+    }
+    if (f < 0) {   /* a new hero: the first free file no other hero here uses (the list always ends with a free one) */
+        n = pc_dir_count();
+        for (i = 0; i < n + 1000 && f < 0; i++) {
+            if (pc_dir_entry(i)->level >= 0 || !pc_hero_file_free_for(i, NULL)) {
+                continue;
+            }
+            for (k = 0; k < MAX_PLAYERS; k++) {
+                if (k != pidx && pc_hero_file[k] == i) {
+                    break;
+                }
+            }
+            if (k == MAX_PLAYERS) {
+                f = i;
+            }
+        }
+    }
+    if (f < 0 || PlayerWriteSaveFile(pidx, f) == 0) {
+        p->save.saved = 0;
+        pc_autosave_told(0);
+    } else {
+        pc_autosave_told(1);
+        p->sel_save_file = f;
+        add_vmu_file(p->sel_card_chan, p->sel_card_slot, f, p->save.name, p->save.leveltot, p->character);
+        online_profile_saved(f, p->save.name);
+        host_log("autosave: player %d %.8s file %d level %d\n", (int)pidx, p->save.name, (int)f, (int)p->save.leveltot);
+    }
+}
+
+static double pc_watch_at[MAX_PLAYERS];   /* the tower: when a change in it is saved, 0: nothing waits */
+void pc_autosave(s32 pidx) {
+    pc_watch_at[pidx] = 0.0;
+    pc_autosaving = 1;
+    pc_autosave_now(pidx);
+    pc_autosaving = 0;
+}
+
+/* saves as soon as something changes in the tower that a hero keeps (a gate opened, another class, a new hero). Every frame of
+   the game (gamemain.c) */
+static u32 pc_watch_sum[MAX_PLAYERS];
+static u32 pc_watch_all[MAX_PLAYERS];   /* with gold, keys and potions, as last saved */
+static u8 pc_watch_known[MAX_PLAYERS];
+/* the tower's own crystals lie about in it: saved once, when the last one is taken or none was for a while */
+#define PC_CRYSTAL_WAIT 20.0
+static s16 pc_watch_crystals[MAX_PLAYERS];
+static u8 pc_watch_slow[MAX_PLAYERS];     /* only crystals wait to be saved */
+static s32 pc_tower_crystals_left(void) {
+    s32 i;
+    for (i = 0; i < NumItems; i++) {
+        if (Items[i].active != -1 && Items[i].info != NULL && Items[i].info->type == 1 && Items[i].info->info.subtype == 15) {
+            return 1;
+        }
+    }
+    return 0;
+}
+static u32 pc_watch_add(u32 sum, const void *data, s32 size) {
+    const u8 *b = (const u8 *)data;
+    while (size-- > 0) {
+        sum = (sum ^ *b++) * 16777619u;
+    }
+    return sum;
+}
+static u32 pc_watch_hero(const Player *p, s32 all) {   /* all: also what only counts once the tower is left, or a potion thrown in it would save each time */
+    const PlayerCharSave *c = &p->save.stuff[p->character];
+    s32 now[8], i;
+    u32 sum = 2166136261u;
+    now[0] = p->character;   /* the hero as they stand, without health and running powerups */
+    now[1] = p->class_id;
+    now[2] = all ? p->gold : 0;
+    now[3] = all ? p->keys : 0;
+    now[4] = all ? p->numpotions : 0;
+    now[5] = p->exp;
+    now[6] = p->shards | c->shards;
+    now[7] = p->runes | c->runes;
+    sum = pc_watch_add(sum, now, sizeof(now));
+    sum = pc_watch_add(sum, p->save.name, sizeof(p->save.name));
+    sum = pc_watch_add(sum, &p->save.class_unlock, sizeof(p->save.class_unlock));
+    for (i = 0; i < 9; i++) {
+        s16 n = i != 1 || all ? c->crystals[i] : 0;   /* 1: the tower's, pc_watch_crystals */
+        sum = pc_watch_add(sum, &n, sizeof(n));
+    }
+    sum = pc_watch_add(sum, c->garg_items, sizeof(c->garg_items));
+    sum = pc_watch_add(sum, &c->legend_items, sizeof(c->legend_items));
+    return pc_watch_add(sum, p->save.waves[p->character], sizeof(p->save.waves[0]));
+}
+static s32 pc_watch_here(s32 pidx) {
+    const Player *p = &players[pidx];
+    return (p->state == 1 || p->state == 4 || p->state == 5) && !net_remote(pidx) &&
+           p->save.name[0] != 0 && !(p->character == 2 && p->hidden_code == player_sumner_desc);
+}
+/* a level or the tower has just begun (gamemain.c; again: back from a secret level). The tower saves everybody, but not after a
+   level that was not completed: their files are as they were, only a new hero has none yet */
+void pc_autosave_stage(s32 again) {
+    s32 i, was_failed = pc_level_failed;
+    pc_level_open = CurWorld != 13;
+    pc_level_failed = 0;
+    memset(pc_fallen_kept, 0, sizeof(pc_fallen_kept));
+    if (CurWorld != 13) {
+        memset(pc_watch_at, 0, sizeof(pc_watch_at));
+        if (pc_save_note == 1) {
+            pc_save_note = 0;   /* nothing is saved here */
+        }
+        if (!again && CurWorld != 12 && !pc_boss_second()) {
+            for (i = 0; i < MAX_PLAYERS; i++) {
+                pc_level_from[i] = players[i].save_backup;
+            }
+            net_level_began();
+        }
+        return;
+    }
+    for (i = 0; i < MAX_PLAYERS; i++) {
+        if (!was_failed || pc_hero_file[i] < 0) {
+            pc_autosave(i);
+        }
+    }
+    for (i = 0; i < MAX_PLAYERS; i++) {
+        pc_watch_at[i] = 0.0;
+        pc_watch_known[i] = pc_watch_here(i);
+        if (pc_watch_known[i]) {
+            pc_watch_sum[i] = pc_watch_hero(&players[i], 0);
+            pc_watch_crystals[i] = players[i].save.stuff[players[i].character].crystals[1];
+            pc_watch_all[i] = pc_watch_hero(&players[i], 1);
+        }
+    }
+}
+void pc_autosave_watch(void) {
+    double host_seconds(void);
+    double now = host_seconds();
+    s32 i;
+    if (game_mode != MG_PLAY || CurWorld != 13 || DemoMode != 0 || start_of_stage != 0 || end_of_stage != 0 || optmenu_active != 0) {
+        return;
+    }
+    for (i = 0; i < MAX_PLAYERS; i++) {
+        u32 sum;
+        s16 crystals;
+        if (!pc_watch_here(i)) {
+            if (players[i].state == 0 || players[i].state == 2 || players[i].state == 3) {   /* gone or picking a hero; else back in a moment */
+                pc_watch_known[i] = 0;
+                pc_watch_at[i] = 0.0;
+            }
+            continue;
+        }
+        sum = pc_watch_hero(&players[i], 0);
+        crystals = players[i].save.stuff[players[i].character].crystals[1];
+        if (!pc_watch_known[i] || sum != pc_watch_sum[i]) {
+            pc_watch_at[i] = now + 1.0;   /* once it stays as it is */
+            pc_watch_slow[i] = 0;
+        } else if (crystals != pc_watch_crystals[i] && (pc_watch_at[i] == 0.0 || pc_watch_slow[i])) {
+            pc_watch_slow[i] = crystals > pc_watch_crystals[i];   /* (else they opened their gate) */
+            pc_watch_at[i] = now + (pc_watch_slow[i] ? PC_CRYSTAL_WAIT : 1.0);
+        }
+        if (pc_watch_at[i] > now + 1.0 && !pc_tower_crystals_left()) {
+            pc_watch_at[i] = now + 1.0;
+        }
+        pc_watch_known[i] = 1;
+        pc_watch_sum[i] = sum;
+        pc_watch_crystals[i] = crystals;
+        if (pc_watch_at[i] != 0.0 && now >= pc_watch_at[i]) {
+            pc_watch_at[i] = 0.0;
+            pc_autosave(i);
+            pc_watch_all[i] = pc_watch_hero(&players[i], 1);
+        }
+    }
+}
+/* the tower is left: what changed in its last second */
+void pc_autosave_tower_left(void) {
+    s32 i;
+    for (i = 0; i < MAX_PLAYERS; i++) {
+        if (pc_watch_here(i) && pc_watch_known[i] && (pc_watch_at[i] != 0.0 || pc_watch_hero(&players[i], 1) != pc_watch_all[i])) {
+            pc_autosave(i);
+        }
+    }
+}
+
+/* the window is closed, or a hero goes: what still waits to be saved */
+static void pc_autosave_waiting(s32 pidx) {
+    if (pc_watch_at[pidx] != 0.0 && CurWorld == 13 && pc_watch_here(pidx)) {
+        pc_autosave(pidx);
+    }
+}
+void pc_autosave_closing(void) {
+    s32 i;
+    for (i = 0; i < MAX_PLAYERS && game_mode == MG_PLAY; i++) {
+        pc_autosave_waiting(i);
+    }
+}
+
+/* the shop is left: every hero here who is standing */
+void pc_autosave_all(void) {
+    s32 i;
+    for (i = 0; i < MAX_PLAYERS; i++) {
+        Player *p = &players[i];
+        if ((p->state == 1 || p->state == 4 || p->state == 5) && !(p->character == 2 && p->hidden_code == player_sumner_desc)) {
+            pc_autosave(i);
+        }
+    }
+}
+
+/* a hero who fell in a level the others completed keeps the gold, the experience and the finds of it (Quit Level and everybody
+   falling: nothing). Health, items, keys and potions are the ones they came with, as the original gives back in the tower */
+static void pc_fallen_keep(s32 pidx) {
+    Player *p = &players[pidx];
+    s32 c = p->character;
+    PlayerCharSave *now = &p->save.stuff[c];
+    const PlayerCharSave *was = &p->save_backup.stuff[c];
+    if (p->state != 0xB || net_remote(pidx) || (c == 2 && p->hidden_code == player_sumner_desc)) {
+        return;
+    }
+    now->gold = p->gold;
+    now->shards |= p->shards;
+    now->runes |= p->runes;
+    now->potions = was->potions;
+    now->keys = was->keys;
+    now->npowerups = was->npowerups;
+    memcpy(now->powerups, was->powerups, sizeof(now->powerups));
+    memcpy(now->powerup_states, was->powerup_states, sizeof(now->powerup_states));
+    p->save.atts[c].exp = p->exp;
+    p->save.atts[c].health = p->save_backup.atts[c].health;
+    p->save.last_alttype = c;
+    p->save.last_color = p->class_id;
+    player_get_from_save(p, -1);
+    pc_fallen_kept[pidx] = 1;
+    pc_autosave(pidx);
+    p->health = 0.0f;   /* still fallen, until the tower or the next level */
+    host_log("autosave: fallen player %d keeps the level: gold %d exp %d\n", (int)pidx, (int)p->gold, (int)p->exp);
+}
+/* the tower: 1 if they are back with what they earned, 0: as the original, with what they had before the level */
+s32 pc_fallen_back(s32 pidx) {
+    if (!pc_fallen_kept[pidx]) {
+        return 0;
+    }
+    player_get_from_save(&players[pidx], -1);
+    return 1;
+}
+
+/* a level is completed (before its results, movie and shop) */
+void achieve_level_done(void);   /* port/host/achieve.c */
+void pc_autosave_level(void) {
+    s32 i;
+    pc_level_open = 0;
+    pc_autosave_all();
+    for (i = 0; i < MAX_PLAYERS; i++) {
+        pc_fallen_keep(i);
+    }
+    achieve_level_done();
+}
+
+/* everybody fell, or the level was given up: nothing of it is kept. The game itself goes back to save_backup in the tower; that has
+   what an online match found, for whoever falls in a level the others complete */
+void pc_level_given_up(void) {
+    s32 i;
+    pc_level_open = 0;
+    pc_level_failed = 1;
+    for (i = 0; i < MAX_PLAYERS; i++) {
+        Player *p = &players[i];
+        const PlayerCharSave *was = &pc_level_from[i].stuff[p->character];
+        PlayerCharSave *b = &p->save_backup.stuff[p->character];
+        if (p->state == 0 || net_remote(i) || (p->character == 2 && p->hidden_code == player_sumner_desc)) {
+            continue;
+        }
+        memcpy(b->crystals, was->crystals, sizeof(b->crystals));
+        memcpy(b->garg_items, was->garg_items, sizeof(b->garg_items));
+        b->shards = was->shards;
+        b->runes = was->runes;
+        b->legend_items = was->legend_items;
+        memcpy(p->save_backup.waves[p->character], pc_level_from[i].waves[p->character], sizeof(p->save_backup.waves[0]));
+        p->save = p->save_backup;
+        p->shards = b->shards;
+        p->runes = b->runes;
+        if (p->state != 0xB) {
+            PlayerRestoreState(i);   /* still standing: called away by an online host */
+        }
+    }
+    net_level_failed();
+    host_log("autosave: the level was not completed, nothing of it is kept\n");
+}
+
+/* online, the host is gone: everybody still in the match keeps what they have at this moment, also in the middle
+   of a level, the one exception to "nothing mid-level". The level itself does not count as finished. mine: the heroes of this PC.
+   The files as they were are copied to save\backups first. Returns 1 saved, 0 there was nobody to save, -1 a file could not be written */
+s32 pc_host_left_save(u32 mine) {
+    int pc_heroes_backup(const int *nums, int n);   /* port/sdk/card.c */
+    int pc_spectate_carry(int num);                 /* port/host/spectate.c */
+    s32 i, w, n = 0, open = pc_level_open, ret = 0;
+    int files[MAX_PLAYERS];
+    s32 save[MAX_PLAYERS];
+    if (pc_left_saved) {
+        return 1;
+    }
+    for (i = 0; i < MAX_PLAYERS; i++) {
+        Player *p = &players[i];
+        s32 fallen = p->state == 8 || p->state == 0xB || p->health <= 0.0f;
+        save[i] = 0;
+        if (!(mine >> i & 1) || p->state == 0 || p->state == 2 || p->save.name[0] == 0 || p->character < 0 || p->character >= 16 ||
+            (p->character == 2 && p->hidden_code == player_sumner_desc) || (p->state == 3 && pc_hero_file[i] < 0)) {
+            continue;   /* nobody, or still choosing */
+        }
+        ret = 1;
+        if (pc_level_failed || (fallen && !open)) {
+            continue;   /* the level was lost before the host went, or what a fallen hero keeps of it is in the file already */
+        }
+        if (p->exp < p->save_backup.atts[p->character].exp) {   /* never happens to a whole hero */
+            host_log("host left: player %d has exp %d, had %d: not saved\n", (int)i, (int)p->exp, (int)p->save_backup.atts[p->character].exp);
+            save[i] = -1;
+            continue;
+        }
+        save[i] = fallen ? 2 : 1;
+        if (open && pc_hero_file[i] >= 0) {
+            files[n++] = pc_hero_file[i];
+        }
+    }
+    if (n > 0) {
+        if (!pc_heroes_backup(files, n)) {   /* the old files stay as they are; a new hero has none to lose */
+            for (i = 0; i < MAX_PLAYERS; i++) {
+                if (save[i] > 0 && pc_hero_file[i] >= 0) {
+                    save[i] = -1;
+                    host_log("host left: player %d not saved, there is no backup\n", (int)i);
+                }
+            }
+        }
+    }
+    pc_level_open = 0;
+    for (i = 0; i < MAX_PLAYERS; i++) {
+        Player *p = &players[i];
+        s32 was = p->state;
+        if (save[i] <= 0) {
+            ret = save[i] < 0 ? -1 : ret;
+            continue;
+        }
+        if (open) {   /* a temple counts once its Skorne is beaten */
+            for (w = 5; w <= 6; w++) {
+                if (!(pc_level_from[i].waves[p->character][w] & 1)) {
+                    p->save.waves[p->character][w] &= ~1;
+                }
+            }
+        }
+        p->save.saved = 0;
+        if (was == 0xB && p->health > 0.0f && pc_spectate_carry(i)) {
+            p->state = 5;   /* they watch: as they are */
+            pc_autosave(i);
+        } else if (save[i] == 2) {
+            p->state = 0xB;
+            pc_fallen_keep(i);
+        } else {
+            pc_autosave(i);
+        }
+        p->state = was;
+        host_log("host left: player %d %.8s state %d gold %d exp %d%s: %s\n", (int)i, p->save.name, (int)was, (int)p->gold, (int)p->exp,
+                 open ? " in a level" : "", p->save.saved == 1 ? "saved" : "NOT saved");
+        if (p->save.saved != 1) {
+            ret = -1;
+        }
+    }
+    pc_level_open = open;
+    pc_save_note = 0;   /* net_game.c tells */
+    pc_left_saved = 1;
+    return ret;
+}
+/* the title menu comes */
+void pc_host_left_over(void) {
+    pc_left_saved = pc_level_open = pc_level_failed = pc_save_note = 0;
+}
+
+/* gamemain.c, every frame of the game: the note, from the first moment there is a picture to show it on */
+void pc_autosave_draw(void) {
+    double host_seconds(void);
+    float gfx_panel_scale(void);
+    static double before;
+    double now = host_seconds(), gone = now - before;
+    s32 y = 290 - (s32)(64.0f * (gfx_panel_scale() > 1.0f ? gfx_panel_scale() - 1.0f : 0.0f));   /* over the status panels, which UI Scale makes taller */
+    before = now;
+    if (pc_cutscene() || (optmenu_active != 0 && game_mode == MG_PLAY && pc_save_note == 1)) {   /* it waits, and keeps the time it has left: the pages have their text there. "Could not save" doesn't wait for a page */
+        if (pc_save_note_until != 0.0) {
+            pc_save_note_until += gone;
+        }
+        return;
+    }
+    if (pc_save_note == 0 || !(game_mode == MG_PLAY || game_mode == MG_OVER || (game_mode == MG_SHOP && shop_did_setup))) {
+        return;
+    }
+    if (pc_save_note_until == 0.0) {
+        pc_save_note_until = now + (pc_save_note == 2 ? 8.0 : 3.5);
+        host_log("autosave: note %d\n", (int)pc_save_note);
+    } else if (now > pc_save_note_until) {
+        pc_save_note = 0;
+        return;
+    }
+    pc_draw_prompt(0.6f, (game_mode == MG_PLAY ? y : 290) - 6, 18, 0, pc_save_note == 2 ? "Could not save. Is the disk full?" : "Autosaved");
+}
+#endif
 
 void PlayersRestoreHealth(void) {
     s32 type;
@@ -3557,12 +4542,12 @@ void PlayersRestoreHealth(void) {
     s32 i;
 
     p = (Player *)((u8 *)players);
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         if (p->state == 8) {
             p->state = 1;
         }
         type = p->character;
-        if (type == 2 && (u32)p->hidden_code == (*(u32 *)&player_sumner_desc)) {
+        if (type == 2 && (uptr)p->hidden_code == (*(uptr *)&player_sumner_desc)) {
             p->health = player_max_healthCopy(p);
         } else {
             p->health = p->save.atts[type].health;
@@ -3577,10 +4562,14 @@ void PlayerRestoreState(s32 pidx) {
     f32 f;
 
     if (p->character == 2 && p->hidden_code == player_sumner_desc) {
+#ifdef PLATFORM_PC
+        f = rewards_full_health(p);
+#else
         f = 100.0 * (p->level - 1) + 500.0;
         if (f > 9999.0f) {
             f = 9999.0f;
         }
+#endif
         p->health = f;
         return;
     }
@@ -3595,8 +4584,22 @@ void PlayerSaveState(s32 pidx, s32 savebackup) {
     if (p->character == 2 && p->hidden_code == player_sumner_desc) {
         return;
     }
+#ifdef PLATFORM_PC
+    if (p->state == 0xB && (pc_fallen_kept[pidx] || trials_rush())) {   /* fell in a fight before, and the others went on: they keep what pc_fallen_keep left. Stored with
+                                                 the 0 health of a fallen hero, the class would begin anew */
+        if (savebackup != 0) {
+            p->save_backup = p->save;
+        }
+        p->save.saved = 0;
+        return;
+    }
+#endif
     player_store_in_save(p);
+#ifdef PLATFORM_PC
+    if (savebackup != 0 && (trials_rush() || (!(CurWorld == 5 && CurLevel == 1) && !(CurWorld == 6 && CurLevel == 1)))) {   /* the boss rush: the fight before counts */
+#else
     if (savebackup != 0 && !(CurWorld == 5 && CurLevel == 1) && !(CurWorld == 6 && CurLevel == 1)) {
+#endif
         p->save_backup = p->save;
     }
     p->save.saved = 0;
@@ -3614,6 +4617,9 @@ static inline s32 ExpToLevelCopy(s32 xp) {
 }
 
 static inline f32 player_max_healthCopy2(Player *pp) {
+#ifdef PLATFORM_PC
+    return rewards_full_health(pp);
+#else
     s32 n = pp->level - 1;
     f32 f;
 
@@ -3622,6 +4628,7 @@ static inline f32 player_max_healthCopy2(Player *pp) {
         f = 9999.0f;
     }
     return f;
+#endif
 }
 
 /* PS2/Xbox load_player_atts(pp) (no GC symbol). */
@@ -3674,12 +4681,20 @@ void player_get_from_save(Player *pp, s32 alttype) {
     }
     pp->character = alttype;
     pp->class_id = pp->save.last_color;
+#ifdef PLATFORM_PC
+    if (pp->class_id < 0 || pp->class_id >= NUM_COLORS) {
+        pp->class_id = 0;   /* a hero file from a later version, or a broken one */
+    }
+#endif
     load_player_atts(pp);
     pp->gold = pp->save.stuff[alttype].gold;
     pp->numpotions = pp->save.stuff[alttype].potions;
     pp->keys = pp->save.stuff[alttype].keys;
     pp->shards = pp->save.stuff[alttype].shards;
     pp->runes = pp->save.stuff[alttype].runes;
+#ifdef PLATFORM_PC
+    rewards_fetch(pp, alttype);
+#endif
     if (0.0f == pp->save.atts[alttype].health) {
         clear_player(pp->index, 0);
     }
@@ -3691,6 +4706,16 @@ void player_get_from_save(Player *pp, s32 alttype) {
     PlayerUpdateAtts(pp, alttype, 0);
     memcpy(pp->powerup, pp->save.stuff[alttype].powerups, 0xB0);
     pp->npowerups = pp->save.stuff[alttype].npowerups;
+#ifdef PLATFORM_PC
+    {   /* a piece of Skorne's without an end, from Random Items before 1.1.0-beta6 (items.c GrabPowerup): no secret code gives one */
+        s32 k;
+        for (k = 0; k < 11; k++) {
+            if (pp->powerup[k].type == 9 && (pp->powerup[k].specialflags & 0xF000) && pp->powerup[k].timeleft < 0.0f) {
+                pp->powerup[k].timeleft = 240.0f;
+            }
+        }
+    }
+#endif
     pp->atts_damagetype = 0;
     pp->shield_flags = 0;
     pp->flags = 0;
@@ -3744,6 +4769,9 @@ void player_store_in_save(Player *pp) {
     pp->save.stuff[type].gold = pp->gold;
     pp->save.stuff[type].potions = pp->numpotions;
     pp->save.stuff[type].keys = pp->keys;
+#ifdef PLATFORM_PC
+    rewards_store(pp, type);
+#endif
     pp->save.stuff[type].shards |= pp->shards;
     pp->save.stuff[type].runes |= pp->runes;
     pp->save.last_alttype = pp->character;
@@ -3824,6 +4852,9 @@ void set_player_default_atts(s32 *pp) {
     for (i = 0; i < 16; i++) {
         LoadPlyrData(p0, i, 0);
         e = (f32 *)((u8 *)pp + i * 0x18);
+#ifdef PC_PTR8
+        e = (f32 *)((u8 *)e + (offsetof(Player, save.atts) - 0xa98));
+#endif
         e[0xa98 / 4] = zero;
         e[0xa9c / 4] = zero;
         e[0xaa0 / 4] = zero;
@@ -3835,11 +4866,11 @@ void set_player_default_atts(s32 *pp) {
 /* Xbox PLAYER.OBJ SetDebugNode (0x36, no GC symbol; PDB `void (struct player *pp)`). */
 static inline void SetDebugNode(Player *pp) {
     if (pp->hand_node != 0) {
-        MBPsysSetDebugNode((u32)pp->hand_node, 0);
+        MBPsysSetDebugNode((uptr)pp->hand_node, 0);
     } else if (pp->lhand != 0) {
-        MBPsysSetDebugNode((u32)pp->lhand, 0);
+        MBPsysSetDebugNode((uptr)pp->lhand, 0);
     } else if (pp->weapon_node != 0) {
-        MBPsysSetDebugNode((u32)pp->weapon_node, 0);
+        MBPsysSetDebugNode((uptr)pp->weapon_node, 0);
     }
 }
 
@@ -3847,8 +4878,7 @@ void load_player(s32 num, Player *pp)
 {
   s32 color;
   char *s;
-  s32 *p;
-  s32 idx;
+  sptr *p;  s32 idx;
   s32 b;
   char colordesc[0x10];
   Player *player;
@@ -3863,7 +4893,7 @@ void load_player(s32 num, Player *pp)
   }
   if (pp->hidden_code != NULL)
   {
-    pp->geo_handle = load_player_model(num, (s32 *)pp, num, (s32)pp->hidden_code);
+    pp->geo_handle = load_player_model(num, (s32 *)pp, num, (sptr)pp->hidden_code);
   }
   else
     if ((((pp->character != PlayerModelData[num].cur_class) || (pp->class_id != PlayerModelData[num].cur_pad)) || (PlayerModelData[num].cur_override != 0)) || ((pp->level / 10) != PlayerModelData[num].cur_tier))
@@ -3913,7 +4943,7 @@ void load_player(s32 num, Player *pp)
   player->dmgdbgnode = 0;
   sprintf(tbuf, "%s%s", player->prefix, player_rhand[b]);
   idx = MBOX_FindObject_Sub(tbuf, pp->geo_handle, player->geo_handle, 1);
-  p = (s32 *)AtreeFindMbidxNode(player->atree.root, idx);
+  p = (sptr *)AtreeFindMbidxNode(player->atree.root, idx);
   if (p != 0)
   {
     player->hand_node = (void *)*p;
@@ -3923,7 +4953,7 @@ void load_player(s32 num, Player *pp)
     pp->hand_node = NULL;
   }
   sprintf(tbuf, "%s%s", pp->prefix, player_lhand[b]);
-  p = (s32 *)AtreeFindMbidxNode(pp->atree.root, MBOX_FindObject_Sub(tbuf, player->geo_handle, pp->geo_handle, 1));
+  p = (sptr *)AtreeFindMbidxNode(pp->atree.root, MBOX_FindObject_Sub(tbuf, player->geo_handle, pp->geo_handle, 1));
   if (p != 0)
   {
     pp->lhand = (void *)*p;
@@ -3934,7 +4964,7 @@ void load_player(s32 num, Player *pp)
   }
   sprintf(tbuf, "%sCFGLOW", pp->prefix);
   idx = MBOX_FindObject_Sub(tbuf, pp->geo_handle, player->geo_handle, -1);
-  p = (idx < 0) ? (0) : ((s32 *)AtreeFindMbidxNode(player->atree.root, idx));
+  p = (idx < 0) ? (0) : ((sptr *)AtreeFindMbidxNode(player->atree.root, idx));
   if (p)
   {
     player->glow = *p;
@@ -3945,7 +4975,7 @@ void load_player(s32 num, Player *pp)
     pp->glow = 0;
   }
   sprintf(tbuf, "%sHEAD", pp->prefix);
-  p = (s32 *)AtreeFindMbidxNode(pp->atree.root, MBOX_FindObject_Sub(tbuf, player->geo_handle, player->geo_handle, 1));
+  p = (sptr *)AtreeFindMbidxNode(pp->atree.root, MBOX_FindObject_Sub(tbuf, player->geo_handle, player->geo_handle, 1));
   if (p != 0)
   {
     player->weapon_node = (void *)*p;
@@ -3955,7 +4985,7 @@ void load_player(s32 num, Player *pp)
     pp->weapon_node = NULL;
   }
   sprintf(tbuf, "%sDUMMY", player->prefix);
-  p = (s32 *)AtreeFindMbidxNode(pp->atree.root, MBOX_FindObject_Sub(tbuf, pp->geo_handle, pp->geo_handle, 1));
+  p = (sptr *)AtreeFindMbidxNode(pp->atree.root, MBOX_FindObject_Sub(tbuf, pp->geo_handle, pp->geo_handle, 1));
   if (p != 0)
   {
     player->grab_node = (void *)*p;
@@ -4219,6 +5249,24 @@ s32 set_hidden_player(Player *pp) {
 }
 #pragma pop
 
+#ifdef PLATFORM_PC
+/* is this name one of the original's secret codes? Loading a hero of that name gives them another look and color, or sets their gold,
+   keys or potions, so a saved hero can't be renamed to one (select.c) */
+s32 pc_name_is_code(const char *name) {
+    s32 i;
+    for (i = 0; i < 27; i++) {
+        if (strncmp(name, Hidden[i].name, 6) == 0) {
+            return 1;
+        }
+    }
+    for (i = 0; i < 18; i++) {
+        if (strncmp(name, Cheats[i].name, 6) == 0) {
+            return 1;
+        }
+    }
+    return strncmp(name, "DBRNKR", 6) == 0;
+}
+#endif
 
 static inline void initSlotTexMods(PlayerModelSlot *e) {
     InitTexMods((atreelist *)e->model_buf, (u32)e->arena);
@@ -4228,24 +5276,30 @@ static inline void initSlotTexMods(PlayerModelSlot *e) {
 static inline s32 playerClassId(s32 i) {
     return players[i].class_id;
 }
-s32 load_player_model(s32 num, s32 *pp, s32 color, s32 hidden) {
+s32 load_player_model(s32 num, s32 *pp, s32 color, sptr hidden) {
     s32 model;
     s32 type;
     s32 idx;
     s32 v;
     s32 ret;
     type = playerClassId(num);
+#ifdef PLATFORM_PC
+    if (g_coop_test_class) players[num].character = players[num].char_type = (num + g_coop_test_class - 1) % 8;
+#endif
     ret = load_player_model_sub(num, (Player *)pp, type, hidden, &PlayerModelData[num]);
     v = pp[3];
     idx = v;
     if (v >= 8) {
         idx -= 8;
     }
-    if (type < 0 || type >= 4) {
+    if (type < 0 || type >= NUM_COLORS) {
         type = num;
     }
     sprintf(tbuf, "players/%s/sfx%s", player_desc[idx], player_color[type]);
     model = MBOX_LoadModelFixed(tbuf, PlayerModelData[num].sfx_max, 0, 0, (u32)PlayerModelData[num].sfx_arena);
+#ifdef PLATFORM_PC
+    recolor_effects(model, type);
+#endif
     PlayerModelData[num].sfx_arena = (void *)model;
     MLMReadFile(tbuf, "anim", PlayerModelData[num].sfx_buf_max, PlayerModelData[num].sfx_buf);
     PlayerModelData[num].sfx_remap = SetupAtreeList((atreelist *)PlayerModelData[num].sfx_buf, model, PlayerModelData[num].sfx_remap);
@@ -4262,7 +5316,7 @@ static inline void loadAnimFile(char *buf, s32 n, char **res, s32 *anim, s32 h) 
     }
     *anim = SetupAtreeList((atreelist *)*res, h, *anim);
 }
-s32 load_player_model_sub(s32 num, Player *pp, s32 color, u32 hidden, PlayerModelSlot *pinfo) {
+s32 load_player_model_sub(s32 num, Player *pp, s32 color, uptr hidden, PlayerModelSlot *pinfo) {
     s32 h;
     s32 d;
     s32 basetype;
@@ -4270,6 +5324,9 @@ s32 load_player_model_sub(s32 num, Player *pp, s32 color, u32 hidden, PlayerMode
 
     basetype = pp->character;
     level = pp->level / 10;
+#ifdef PLATFORM_PC
+    if (g_coop_test_level) level = g_coop_test_level / 10;
+#endif
     color = players[num].class_id;
     d = basetype;
     if (basetype >= 8) {
@@ -4283,6 +5340,12 @@ s32 load_player_model_sub(s32 num, Player *pp, s32 color, u32 hidden, PlayerMode
         sprintf(tbuf, "players/%s/%s", player_desc[basetype], player_color[color]);
     }
     h = MBOX_LoadModelFixed(tbuf, pinfo->model_max, 0, 0, (u32)pinfo->arena);
+#ifdef PLATFORM_PC
+    if (hidden == 0) {
+        recolor_model(h, color);
+    }
+    recolor_glow(h, color);
+#endif
     loadAnimFile(tbuf, pinfo->anim_max, &pinfo->anim_buf, &pinfo->anim_remap2, h);
     pinfo->arena = (void *)h;
     pinfo->cur_class = basetype;
@@ -4315,7 +5378,7 @@ static inline void ClearGotIt(void) {
     GotIt *p = ((GotIt *)got_it);
     s32 i;
 
-    for (i = 0; i < 24; i++, p++) {
+    for (i = 0; i < GOT_ITS; i++, p++) {
         p->state = 0;
         if (p->blit2 != NULL) {
             MBRemoveBlit(p->blit2);
@@ -4339,7 +5402,7 @@ void reset_players(void) {
 
     It = -1;
     it_blit = 0;
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         reset_players_sub(i);
     }
     for (i = 0; i < 4; i++) {
@@ -4384,6 +5447,9 @@ static void reset_players_sub(s32 num) {
     s32 lx;
     s32 box_cy;
     MiniInvState* tb;
+#ifdef PLATFORM_PC
+    PC_COLS(PC_COLS_PANEL);
+#endif
 
     bkg_blit[num][0] = MBNewBlit(0, 0, bxat(box_lx, num), 0x130, 0x80, -1);
     bkg_blit[num][1] = MBNewBlit(0, 0, bxat(box_lx, num), 0x140, 0x80, -1);
@@ -4462,7 +5528,7 @@ static void reset_players_sub(s32 num) {
 void init_players(void) {
     s32 i;
 
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         memset(&players[i], 0, sizeof(Player));
         players[i].class_id = i;
         players[i].index = i;
@@ -4489,7 +5555,7 @@ void setup_player_models(void) {
     s32 i;
 
     GetMaxPlayerModelSize();
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         LogfilePrintf("    Player %d... MEM=%d\n", i, BytesFree());
         sprintf(tbuf, "PLAYER %d", i);
         initEntry(i);
@@ -4505,7 +5571,7 @@ void GetMaxPlayerModelSize(void) {
     if (got_max_player_sizes != 0) {
         return;
     }
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         s = &PlayerModelData[i];
         s->model_max = 0xB800;
         s->model_buf_max = 0x4D800;
@@ -4515,7 +5581,7 @@ void GetMaxPlayerModelSize(void) {
         s->sfx_buf_max = 0xC000;
         s->sfx_arena_max = 0x18000;
     }
-    for (i = 1; i < 4; i++) {
+    for (i = 1; i < MAX_PLAYERS; i++) {
         s = &PlayerModelData[i];
         PlayerModelData[0].model_max = PlayerModelData[0].model_max;
         if ((s32)s->model_max > (s32)PlayerModelData[0].model_max) {
@@ -4540,7 +5606,7 @@ void GetMaxPlayerModelSize(void) {
             PlayerModelData[0].sfx_arena_max = s->sfx_arena_max;
         }
     }
-    for (i = 1; i < 4; i++) {
+    for (i = 1; i < MAX_PLAYERS; i++) {
         s = &PlayerModelData[i];
         s->model_max = PlayerModelData[0].model_max;
         s->model_buf_max = PlayerModelData[0].model_buf_max;
@@ -4624,6 +5690,9 @@ static inline void startDeathFx(Player *p, u32 value) {
     }
 }
 
+#ifdef PLATFORM_PC
+#include "../../../port/host/settings.h"
+#endif
 void PlayerProcessPowerups(Player *pp) {
     s32 player = pp->index;
     u32 oldspecial;
@@ -4650,12 +5719,28 @@ void PlayerProcessPowerups(Player *pp) {
     pp->flags = 0;
 
     for (i = 0; i < 11; i++) {
+#ifdef PLATFORM_PC
+        if (pp->powerup_state[i] == 2 && trials_on(TR_NO_ITEMS)) {
+            pp->powerup_state[i] = 3;   /* off, with the time it has left */
+        }
+#endif
         if (0.0 != pp->powerup[i].timeleft && pp->powerup_state[i] == 2) {
             f32 timeleft;
+#ifdef PLATFORM_PC
+            if (rewards_endless(player, pp->powerup[i].type, pp->powerup[i].specialflags)) {
+                if (pp->powerup[i].timeleft > 0.0 && pp->powerup[i].timeleft < 30.0) {
+                    pp->powerup[i].timeleft = 30.0f;   /* no blinking before an end that doesn't come */
+                }
+            } else
+#endif
             if (CurWorld != 0xD && trig_cam_active == 0 && start_of_stage == 0 && pp->powerup[i].timeleft > 0.0) {
                 if (BossType >= 0) {
                     if (BossActive != 0 && BossIsDead == 0) {
+#ifdef PLATFORM_PC
+                        pp->powerup[i].timeleft -= SPF;   /* the same as in normal play */
+#else
                         pp->powerup[i].timeleft -= 3.0 * SPF;
+#endif
                     }
                 } else {
                     pp->powerup[i].timeleft -= SPF;
@@ -4997,12 +6082,31 @@ void PlayerProcessPowerups(Player *pp) {
     } else {
         pp->hourglass_flag = 1;
     }
+#ifdef PLATFORM_PC
+    {   /* a stat above 999 (a reward) carries its range on */
+        f32 shots = pp->char_type == 2 || pp->char_type == 6 ? pp->att_magic : pp->att_fight;
+#define PC_CLAMP(v, range, stat) if (v < range[0]) v = range[0]; else if (v > rewards_stat_most(range[1], range[0], stat)) v = rewards_stat_most(range[1], range[0], stat)
+        PC_CLAMP(pp->stat_damage, fight_range, pp->att_fight);
+        PC_CLAMP(pp->stat_armor, armor_range, pp->att_armor);
+        PC_CLAMP(pp->magic_power, magic_range, pp->att_magic);
+        PC_CLAMP(pp->light_range, speed_range, pp->att_speed);
+        for (i = 0; i < 11; i++) {   /* the endless Speed, while it is switched on */
+            if (pp->powerup[i].type == 9 && (pp->powerup[i].specialflags & 0x10000) && pp->powerup[i].timeleft != 0.0f && pp->powerup_state[i] == 2) {
+                pp->light_range = rewards_walk(player, pp->light_range, speed_range[1], speed_range[0]);
+                break;
+            }
+        }
+        PC_CLAMP(pp->stat_missile_dmg, missiledmg_range, shots);
+        PC_CLAMP(pp->stat_missile_spd, missilespd_range, shots);
+    }
+#else
     pp->stat_damage = StatClamp(pp->stat_damage, ((StatRange *)&(*(StatRange *)&fight_range)));
     pp->stat_armor = StatClamp(pp->stat_armor, ((StatRange *)&(*(StatRange *)&armor_range)));
     pp->magic_power = StatClamp(pp->magic_power, ((StatRange *)&(*(StatRange *)&magic_range)));
     pp->light_range = StatClamp(pp->light_range, ((StatRange *)&(*(StatRange *)&speed_range)));
     pp->stat_missile_dmg = StatClamp(pp->stat_missile_dmg, ((StatRange *)&(*(StatRange *)&missiledmg_range)));
     pp->stat_missile_spd = StatClamp(pp->stat_missile_spd, ((StatRange *)&(*(StatRange *)&missilespd_range)));
+#endif
 }
 
 
@@ -5135,11 +6239,19 @@ void PlayerProcessMikeyPUP(Player *pp) {
         AnimateATree(&pp->mikey_obj_atree, 0, 0);
         {
             s32 timer = pp->mikey_dropped_flag;
+#ifdef PLATFORM_PC
+            if (pc_steps30 && timer < 0x3C && timer % 10 == 0) {   /* the decoy stands 10 s at every frame rate */
+#else
             if (timer < 0x3C && timer % 10 == 0) {
+#endif
                 StartGemFX(pp->mikey_objgrp.coll_pos, rand() % 4 + 1);
             }
         }
+#ifdef PLATFORM_PC
+        pp->mikey_dropped_flag += pc_steps30;
+#else
         pp->mikey_dropped_flag++;
+#endif
         slot = player_find_powerup_from_typemask(pp, 9, 0x100000);
         if (slot >= 0 && pp->powerup_state[slot] == 2) {
             pp->mikey_dropped_flag = 300;
@@ -5210,6 +6322,9 @@ void AppendItemToLevel(const char *desc, s32 props, f32 px, f32 py, f32 pz) {
 
 typedef struct {
     s32 type;
+#ifdef PC_PTR8
+    s32 pad;        /* as in iteminfo */
+#endif
     s32 arg;
     s16 list[34];
     char *name;
@@ -5265,7 +6380,7 @@ void do_see_thru(u8 *pp) {
         else
             name = def->name;
 
-        for (i = 0; i < 4; i++) {
+        for (i = 0; i < MAX_PLAYERS; i++) {
             if (i != player && seethru_chest[i] == ent)
                 name = NULL;
         }
@@ -5275,7 +6390,7 @@ void do_see_thru(u8 *pp) {
             if (seethru_chest[player] != ent) {
                 SeeThruDetachItemCopy(player);
                 MBTreeSetAlpha(ent->objgrp.node, 0xC0, 1);
-                seethru_parent[player] = (s32)ent->objgrp.node->parent;
+                seethru_parent[player] = (sptr)ent->objgrp.node->parent;
                 MBNodeSetParent((mbnode *)seethru_node[player], (mbnode *)seethru_parent[player]);
                 CopyMat3(ent->objgrp.node->mat[0], seethru_node[player]->mat[0]);
                 seethru_node[player]->mat[3][0] = ent->objgrp.node->mat[3][0];
@@ -5339,14 +6454,14 @@ s32 ClosestChest(u8 *pp) {
     f32 v[3];
     f32 pos[3];
 
-    StartItemGrid((f32 *)(pp + 0x44), min_dist);
+    StartItemGrid((f32 *)(pp + offsetof(Player, pos)), min_dist);
     while ((i = NextGridItem()) >= 0) {
         p = &Items[i];
         s = &p->info->type;
         if (p->active != -1 && *s == 2 && p->minoff == 0 && p->action == 0) {
-            t = (s32 *)((u8 *)WorldInfo.iteminfo + p->data.container.index * 0x50);
+            t = (s32 *)((u8 *)WorldInfo.iteminfo + p->data.container.index * sizeof(iteminfo));
             if (*t == -1 || *t == 4 || *t == 1) {
-                Vec3Sub(v, p->objgrp.worldmat[3], (f32 *)(pp + 0x44));
+                Vec3Sub(v, p->objgrp.worldmat[3], (f32 *)(pp + offsetof(Player, pos)));
                 d = Vec3Len(v);
                 if (d < min_dist) {
                     min_dist = d;
@@ -5374,6 +6489,9 @@ s32 PlayerUsePowerup(Player *pp, s32 type, s32 flags, f32 dvalue) {
         ret = (s32)pp->powerup[i].attributeadd;
         if ((s32)pp->powerup[i].attributeadd < 0) {
             ret = 1;
+#ifdef PLATFORM_PC
+        } else if (rewards_endless(pp->index, type, pp->powerup[i].specialflags)) {
+#endif
         } else if (CurWorld != 0xD) {
             if (dvalue < 0.0f) {
                 pp->powerup[i].attributeadd = 0.0f;
@@ -5412,6 +6530,11 @@ void PlayerAddPowerup(Player *pp, s32 type, s32 properties, f32 value, f32 durat
     }
     for (i = 0; i < 11; i++) {
         t = pp->powerup[i].timeleft;
+#ifdef PLATFORM_PC
+        if (t != 0.0f && rewards_endless(pp->index, pp->powerup[i].type, pp->powerup[i].specialflags)) {
+            t = 1000000.0f;   /* the last to make room */
+        }
+#endif
         if (t < 0.0f) {
             if (pp->powerup[i].type == type) {
                 t = -1.0f;
@@ -5475,16 +6598,32 @@ void PlayerUpdateAtts(Player *pp, s32 alttype, PlayerSaveAttributes *atts) {
     LoadPlyrData(type, alttype, 0);
     v = ((plyr_data * *)PlayerData)[type]->fight_min + (f32)((pp->level - 1) * 5);
     v = MIN(v, ((plyr_data * *)PlayerData)[type]->fight_max);
+#ifdef PLATFORM_PC
+    pp->att_fight = MIN(v + atts->fight_add, rewards_stat(type, RW_FIGHT));
+#else
     pp->att_fight = MIN(v + atts->fight_add, 999.0);
+#endif
     v = ((plyr_data * *)PlayerData)[type]->armor_min + (f32)((pp->level - 1) * 5);
     v = MIN(v, ((plyr_data * *)PlayerData)[type]->armor_max);
+#ifdef PLATFORM_PC
+    pp->att_armor = MIN(v + atts->armor_add, rewards_stat(type, RW_ARMOR));
+#else
     pp->att_armor = MIN(v + atts->armor_add, 999.0);
+#endif
     v = ((plyr_data * *)PlayerData)[type]->magic_min + (f32)((pp->level - 1) * 5);
     v = MIN(v, ((plyr_data * *)PlayerData)[type]->magic_max);
+#ifdef PLATFORM_PC
+    pp->att_magic = MIN(v + atts->magic_add, rewards_stat(type, RW_MAGIC));
+#else
     pp->att_magic = MIN(v + atts->magic_add, 999.0);
+#endif
     v = ((plyr_data * *)PlayerData)[type]->speed_min + (f32)((pp->level - 1) * 5);
     v = MIN(v, ((plyr_data * *)PlayerData)[type]->speed_max);
+#ifdef PLATFORM_PC
+    pp->att_speed = MIN(v + atts->speed_add, rewards_stat(type, RW_SPEED));
+#else
     pp->att_speed = MIN(v + atts->speed_add, 999.0);
+#endif
 }
 
 
@@ -5494,7 +6633,7 @@ void SetPlayerWindows(s32 forcehide) {
     s32 j;
 
     alpha = forcehide ? 0xFF : 0;
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         for (j = 0; j < 6; j++) {
             if (bkg_blit[i][j] != NULL) {
                 MBBlitSetAlpha(bkg_blit[i][j], alpha);
@@ -5550,10 +6689,28 @@ void do_got_it(void) {
     s32 unused[1];
     s32 type;
     s32 t;
+#ifdef PLATFORM_PC
+    PC_COLS(PC_COLS_PANEL);
+    if (pc_cutscene()) {   /* behind the cut's bar, as the panels are: they go on afterwards */
+        if (skip_wave != 0 || quit_level != 0) {
+            init_got_it();
+        }
+        return;
+    }
+#endif
 
-    for (i = 0; i < 24; i++) {
+    for (i = 0; i < GOT_ITS; i++) {
         e = ((GotIt *)got_it + (i));
         type = e->player;
+#ifdef PLATFORM_PC
+        if ((e->type == 1 || e->type == GOT_STOLEN) && e->count < 0 && e->count > -JUNK_NOTHING && e->state >= 2 && e->state <= 4 && e->blit1 != NULL) {
+            f32 oldz = MBSetFontZ(63990.0f);   /* what the junk cost or a pickpocket took, above its picture */
+            MBBlitGetPos(e->blit1, NULL, &y, NULL);
+            sprintf(nam, e->type == GOT_STOLEN ? "Stolen %d" : "%d", e->count);
+            DrawTextScaled(-(box_lx[type] + 0x40), y - 14, 1, 0xFF3030, e->type == GOT_STOLEN ? 1.2f : 1.5f, nam);
+            MBSetFontZ(oldz);
+        }
+#endif
         switch (e->state) {
         case -1:
             e->state = 0;
@@ -5632,12 +6789,30 @@ void do_got_it(void) {
                 e->blit1 = MBOX_NewBlit(nam, x, 0);
                 if (CurWorld == 12) {
                     e->blit2 = MBOX_NewBlit("COINHUD", x, 0);
+#ifdef PLATFORM_PC
+                } else if (e->count >= 0) {   /* a small share of shared gold is no junk */
+#else
                 } else if (e->count > 10) {
+#endif
                     e->blit2 = MBOX_NewBlit("GOLD", x, 0);
                 } else {
                     e->blit2 = MBOX_NewBlit("JUNK", x, 0);
+#ifdef PLATFORM_PC
+                    if (e->blit2 != NULL) {
+                        MBBlitSetColor(e->blit2, 0xFF5050);
+                    }
+#endif
                 }
                 break;
+#ifdef PLATFORM_PC
+            case GOT_STOLEN:
+                e->blit1 = MBOX_NewBlit(nam, x, 0);
+                e->blit2 = MBOX_NewBlit("GOLD", x, 0);
+                if (e->blit2 != NULL) {
+                    MBBlitSetColor(e->blit2, 0xFF5050);
+                }
+                break;
+#endif
             case 5:
             case 6:
             case 7:
@@ -5693,7 +6868,7 @@ static inline void freeHandle(void **p) {
 void kill_got_it(s32 player) {
     s32 i;
 
-    for (i = 0; i < 0x18; i++) {
+    for (i = 0; i < GOT_ITS; i++) {
         if (player == got_it[i].player) {
             got_it[i].state = 0;
             freeHandle(&got_it[i].blit1);
@@ -5708,12 +6883,35 @@ void add_got_it(s32 who, s32 what, s32 value) {
     s32 i;
 
     p = ((GotIt *)got_it);
-    for (i = 0; i < 0x18; i++, p++) {
+#ifdef PLATFORM_PC
+    if (what == GOT_STOLEN) {   /* robbed again while it shows: one pop-up that counts on, not one over the other */
+        for (i = 0; i < GOT_ITS; i++) {
+            if (p[i].player == who && p[i].type == what && p[i].state >= 1 && p[i].state <= 3) {
+                p[i].count += value;
+                if (p[i].state == 3) {
+                    p[i].timer = 90;
+                }
+                return;
+            }
+        }
+    }
+    if (what == 10 || what == 13 || what == 15 || what == 16) {   /* tower.c shows these above every hero who gets them, the finder too: once is enough */
+        for (i = 0; i < GOT_ITS; i++) {
+            if (p[i].player == who && p[i].type == what && p[i].state >= 1 && p[i].state <= 3) {
+                if (p[i].state == 3) {
+                    p[i].timer = 90;
+                }
+                return;
+            }
+        }
+    }
+#endif
+    for (i = 0; i < GOT_ITS; i++, p++) {
         if (p->state == 0) {
             break;
         }
     }
-    if (i >= 0x18) {
+    if (i >= GOT_ITS) {
         return;
     }
     switch (what) {
@@ -5721,6 +6919,9 @@ void add_got_it(s32 who, s32 what, s32 value) {
     case 6: case 7: case 8: case 9: case 10:
     case 13:
     case 15: case 16:
+#ifdef PLATFORM_PC
+    case GOT_STOLEN:
+#endif
         p->state = 1;
         p->player = who;
         p->type = what;
@@ -5736,7 +6937,7 @@ void init_got_it(void) {
     s32 i;
 
     p = ((GotIt *)got_it);
-    for (i = 0; i < 0x18; i++, p++) {
+    for (i = 0; i < GOT_ITS; i++, p++) {
         p->state = 0;
         if (p->blit2 != NULL) {
             MBRemoveBlit(p->blit2);
@@ -5752,9 +6953,9 @@ void init_got_it(void) {
 void UpdatePlayerWorldMat(Player *pp, s32 offsets) {
     u8 *obj = (u8 *)pp;
     if (!(((Player *)obj)->hud_flags & 0x20)) {
-        UpdateObjWorldMat((OBJGRP*)(obj + 0x14));
+        UpdateObjWorldMat((OBJGRP*)(obj + offsetof(Player, mat)));
         if (offsets != 0) {
-            UpdateObjOffsets((OBJGRP*)(obj + 0x14), ((Player *)obj)->anchor_fwd, ((Player *)obj)->anchor_pos);
+            UpdateObjOffsets((OBJGRP*)(obj + offsetof(Player, mat)), ((Player *)obj)->anchor_fwd, ((Player *)obj)->anchor_pos);
         }
     }
 }
@@ -5784,6 +6985,79 @@ static inline void mini_inventory_set_selection_info(s32 player, s32 n) {
     }
 }
 
+#ifdef PLATFORM_PC
+/* a hero of another PC (net_game.c): their item bar is shown as it stands there. One byte: 0 closed, else the name's line
+   in mini_inv_items + 1, and 0x80 while the item is in use */
+int pc_item_bar(int num) {
+    const MiniInvState *sel = &mini_inv[num];
+    s32 j;
+    if (sel->state != 1 || sel->selection < 0 || sel->label_string == NULL) {
+        return 0;
+    }
+    for (j = 0; j < mini_inv_item_count; j++) {
+        if (mini_inv_items[j].name == sel->label_string) {
+            return (j + 1) | (players[num].powerup_state[sel->selection] == 2 ? 0x80 : 0);
+        }
+    }
+    return 0;
+}
+/* the item's name above the hero's panel, never into the next one */
+static void pc_item_label(s32 num, s32 y, s32 glow) {
+    char *name = mini_inv[num].label_string;
+    s32 compact = pc_cols_compact();
+    s32 x = compact ? box_lx[num] + 6 : mini_inv[num].center_x[0] + 0xC;
+    f32 room = compact ? PC_PANEL_W - 10.0f : 100.0f;
+    f32 scale = 0.45f, wide = FontStringWidth(name, 6, 0.45f);
+    PC_COLS(compact ? PC_COLS_COMPACT : pc_cols_now());
+    if (wide > room) {
+        scale *= room / wide;
+    }
+    if (glow) {
+        DrawGlowText(scale, x, y, name);
+    } else {
+        DrawTextScaled(x, y, 6, 0xFFFFFF, scale, name);
+    }
+}
+/* itembar.c: the item chosen in the PC's own bar or grid; the other PCs show its name while it is `on` (pc_item_bar) */
+void pc_item_shown(int num, int slot, int on) {
+    MiniInvState *sel = &mini_inv[num];
+    if (slot >= 0 && sel->selection != slot) {
+        sel->selection = slot;
+    }
+    sel->state = on && slot >= 0;
+    if (sel->state) {
+        mini_inventory_set_selection_info(num, mini_inv_item_count);
+    }
+}
+static void pc_item_bar_remote(s32 num) {
+    MiniInvState *sel = &mini_inv[num];
+    s32 bar = net_item_bar(num);
+    s32 j = (bar & 0x7F) - 1;
+    if (j < 0 || j >= mini_inv_item_count) {
+        sel->state = 0;
+        return;
+    }
+    sel->state = 1;
+    sel->label_string = mini_inv_items[j].name;
+    pc_item_label(num, sel->center_y[0] - 0x19, bar & 0x80);
+}
+const char *pc_items_label(int num) { return mini_inv[num].label_string != NULL ? mini_inv[num].label_string : "-"; }
+#endif
+
+#ifdef PLATFORM_PC
+/* special items are picked with the PC's own bar or grid (port/host/itembar.c); the GameCube's one name at a time is gone */
+void mini_inventory_update(s32 plyr) {
+    if (game_mode != 0x4010 || paused != 0) {
+        return;
+    }
+    if (net_remote(plyr)) {
+        pc_item_bar_remote(plyr);
+    } else {
+        pc_items_frame(plyr, pc_items_style(plyr));
+    }
+    pc_items_active(plyr);
+}
+#else
 void mini_inventory_update(s32 plyr) {
     Player *pp = &players[plyr];
     MiniInvState *sel;
@@ -5947,6 +7221,7 @@ s32 mini_inventory_find_next_selectable_item(s32 plyr) {
     }
     return i;
 }
+#endif
 
 /* Xbox mini_inventory_reset (void, 0x29 bytes, first of the Xbox
  * mini_inventory_* group; GC emits the group reversed). The 3-parameter Xbox
@@ -5956,4 +7231,3 @@ void mini_inventory_reset(void) {
     inventory_model = MBOX_LoadModelFixed("INVENTORY", 0, 0, 0, -1);
     ShopLoadData();
 }
-

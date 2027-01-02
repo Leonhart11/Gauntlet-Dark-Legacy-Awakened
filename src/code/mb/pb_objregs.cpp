@@ -18,10 +18,18 @@
 #include "code/fakeps2/fakelib.h"
 #include "code/fakeps2/vucode.h"
 #include "dolphin/gx.h"
+#ifdef PLATFORM_PC
+#include "pc_seams.h"
+#include "pc_vec.h"
+#endif
 extern "C" {
 
 /* MWCC runtime float -> unsigned conversion (src/Runtime); no header declares it */
+#ifdef PLATFORM_PC /* port/sdk/runtime.c takes a double: a float argument would be read wrong on x86 */
+s32 __cvt_fp2unsigned(f64);
+#else
 s32 __cvt_fp2unsigned(f32);
+#endif
 
 /* module types */
 
@@ -188,12 +196,24 @@ typedef struct ObjRegsUv {
 
 
 /* The .bss block below is addressed by the drawing code as one ObjRegsWork view based at rdb. */
+#ifdef PLATFORM_PC
+/* PC: the compiler would place these freely, so they are one real block with
+ * the GameCube order (the drawing code reaches them through ObjRegsWork). */
+static u8 gObjRegsBlock[sizeof(ObjRegsWork)] __attribute__((aligned(16)));
+#define rdb (*(u8(*)[sizeof(DoRegs)])gObjRegsBlock)
+#define sChromeS (((ObjRegsWork*)gObjRegsBlock)->chromeS)
+#define sChromeT (*(f32(*)[16])(gObjRegsBlock + offsetof(ObjRegsWork, chromeT)))
+#define sDrawTexIds (*(u32(*)[0x18])(gObjRegsBlock + offsetof(ObjRegsWork, defState)))
+#define sVertBuffer (((ObjRegsWork*)gObjRegsBlock)->verts)
+#define sPosLightList (*(PBPOSLIGHTVU(*)[18])(gObjRegsBlock + offsetof(ObjRegsWork, posLights)))
+#else
 u8 rdb[0xF8];
 f32 sChromeS[4];
 f32 sChromeT[16];
 u32 sDrawTexIds[0x18];
 DrawVtx sVertBuffer[200];
 PBPOSLIGHTVU sPosLightList[18];
+#endif
 ObjRegsUv ordb = {
     {
         0, 1, 0, 0, 0x00004000, 0x00040000, 0x00080000, 0x00100000, 0x00200000, 0x00400000,
@@ -257,9 +277,15 @@ f32 CurPercentage;
 s8 CurPercentageInit;
 
 
+#ifndef PLATFORM_PC /* the PC build has the C library's math.h */
 /* C library call game/libc.h lacks (float, as atan2 there) */
 f32 atan(f32);
+#endif
 
+
+#ifdef PLATFORM_PC
+#include "../../../port/host/recolor.h"
+#endif
 
 /* defined after pbSetDORegs, their caller */
 void setupKeepA(DoRegs *oi, s32 altidx);
@@ -281,6 +307,11 @@ void sFlushSubVertBuffer(s32 NumVerts, DrawVtx *Buffer) {
             sCullMode = tex;
             GXSetCullMode(CullModes[tex]);
         }
+#ifdef PLATFORM_PC /* the same, without writing and reading every number one by one */
+        if (gx_pc_strip(Buffer, NumVerts, sVtxFormat == 1)) {
+            return;
+        }
+#endif
         GXBegin(GX_TRIANGLESTRIP, GX_VTXFMT0, NumVerts);
         for (i = 0; i < NumVerts; i++) {
             GXPosition3f32(Buffer[i].pos[0], Buffer[i].pos[1], Buffer[i].pos[2]);
@@ -464,6 +495,9 @@ static inline u32 _4ByteLittle2NativeEndian(u32 Data) {
     u8 *s = (u8 *)&Data;
     u8 *d = (u8 *)&r;
 
+#ifdef PLATFORM_PC /* the PC is little-endian too: nothing to swap */
+    return Data;
+#endif
     d[0] = s[3];
     d[1] = s[2];
     d[2] = s[1];
@@ -741,6 +775,11 @@ void sDrawGeom(u32 *geom, void *mtx, DoRegs *oi, u32 jmp_idx) {
                 in[2] = (s32)_4ByteLittle2NativeEndian(((u32 *)posData)[2]);
             }
             sceVu0DivVectorXYZ(in, in, 128.0f);
+#ifdef PLATFORM_PC
+            if (pc_seam_count) {
+                pc_seam_move(in);
+            }
+#endif
             sceSamp0MultVec(pos, w->cameraMtx, in);
             pos[2] += sZMod1 / -8388735.0f;
             if (sLightMapOn) {
@@ -832,6 +871,9 @@ s32 pbSetDORegs(s32 base, u32 texidx, s32 lodk, u32 lmidx, u32 zatr_flags, u32 m
     s32 hasArg;
     u8 unused[0x18]; /* never referenced, but the original frame has room for it */
 
+#ifdef PLATFORM_PC
+    recolor_node = node != NULL ? node->extra_byte : 0;
+#endif
     oi->nregs = 0;
     oi->o_clamp_ptr = 0;
     sRegsObjId = model;
@@ -956,6 +998,9 @@ s32 pbSetDORegs(s32 base, u32 texidx, s32 lodk, u32 lmidx, u32 zatr_flags, u32 m
     SetPerspectiveMode(1);
     SetViewportHeight(gVpScaleY);
     sDrawGeom(geom, mtx, oi, count);
+#ifdef PLATFORM_PC
+    recolor_node = 0;
+#endif
     return 0;
 }
 
@@ -1073,6 +1118,7 @@ void setupKeepA(DoRegs *oi, s32 altidx) {
 
 /* sqrtf, atan2f and atanf: MSL math.h's inline wrappers (sqrtf as Newton
  * steps from frsqrte). */
+#ifndef PLATFORM_PC /* PC: math.h's sqrtf, atan2f and atanf */
 static inline f32 sqrtf(f32 x) {
     static const f64 _half = 0.5;
     static const f64 _three = 3.0;
@@ -1088,12 +1134,17 @@ static inline f32 sqrtf(f32 x) {
     }
     return x;
 }
+#endif
 
 static inline void clearReg(DoRegs *obj, s32 i) {
     obj->regs[i].w.lo = 0;
     obj->regs[i].w.hi = 0;
 }
 
+#ifdef PLATFORM_PC /* the game's sqrtf (controls.c) and atan2f (port/sdk/runtime.c); atanf is math.h's */
+extern "C" f32 sqrtf(f32 x);
+extern "C" f32 atan2f(f32 y, f32 x);
+#else
 static inline f32 atan2f(f32 y, f32 x) {
     return atan2(y, x);
 }
@@ -1101,6 +1152,7 @@ static inline f32 atan2f(f32 y, f32 x) {
 static inline f32 atanf(f32 x) {
     return atan(x);
 }
+#endif
 
 s32 setChrome(DoRegs *oi, s32 unused, mbnode *node, f32 (*mtx)[4]) {
     f32 imtx[4][4];

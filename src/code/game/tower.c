@@ -27,6 +27,10 @@
 #include "code/game/options.h"
 #include "code/game/gamedefs.h"
 #include "code/game/menu.h"
+#ifdef PLATFORM_PC
+#include "../../../port/host/net_game.h"
+#include "../../../port/host/trials.h"
+#endif
 /* code/game/tower.c (Xbox TOWER.OBJ), .text 0x800A18E8-0x800A4870: the tower hub and
  * Sumner's speeches. */
 
@@ -52,7 +56,7 @@ s32 sumner_plyr_sidx = -1;
 s32 sumner_anim_idx;
 s32 sumner_wiz_anim;
 u8 *sumner_event_showitem;
-s32 sumner_event_shownode;
+sptr sumner_event_shownode;
 s32 sumner_event_timer;
 s32 sumner_event_flag;
 s32 sumner_delay;
@@ -60,23 +64,98 @@ s32 sumner_cam_active;
 s32 sumner_speech_frame;
 s32 sumner_speech_idx;
 f32 sumner_speech_time;
-u32 SumnerGhostNode;
+uptr SumnerGhostNode;
 s32 TowerNewPlayer;
 f32 CrystalActiveTime;
 f32 SumnerHintTime;
 s32 SumnerAnimNow;
-u32 SumnerNode;
+uptr SumnerNode;
 s32 TowerCounter;
 f32 tower_haveall_mtime;
 
 /* ---- .bss ---- */
+#ifdef PLATFORM_PC
+static f32 tower_door_mtime[9];   /* the last realm's gate is number 8: with 8 places its time went over Sumner's model (a crash) */
+#else
 static f32 tower_door_mtime[8];
+#endif
 static f32 tower_garg_mtime[3];
 static char tbuf[0x20]; /* "RUNE%d" / "SHARD%d" scratch */
-static s32 sumner_plyr_newlevel[4];           /* per player: the new level if it crossed a multiple of 10 or reached 99, else 0 */
+static s32 sumner_plyr_newlevel[MAX_PLAYERS];           /* per player: the new level if it crossed a multiple of 10 or reached 99, else 0 */
 static atree SumnerGhostAtree;           /* the "WIZARD" atree shown during the level-up speech */
 static atree SumnerAtree;        /* Sumner (the "GWIZ" atree) */
 
+#ifdef PLATFORM_PC
+/* co-op: whose progress opens the realms, the exits and Sumner's windows: player 1's (the first who plays). Online it is the host's, in
+ * net_progress(); this is then the first hero of this PC. A hero who is behind goes along and gets what the group completes, one who is
+ * ahead opens nothing. -1: nobody plays */
+s32 pc_leader(void) {
+    s32 i;
+    for (i = 0; i < MAX_PLAYERS; i++) {
+        if (players[i].state != 0 && !net_remote(i)) {
+            return i;
+        }
+    }
+    return -1;
+}
+/* who gets what the group finds: also a hero who is dying or fallen, as online. Else player 1 could miss what opens the next realm */
+#define GAINS(p, original) ((p)->state == 1 || (p)->state == 4 || (p)->state == 5 || (p)->state == 8 || (p)->state == 0xB)
+#define DOWN(p) ((p)->state == 8 || (p)->state == 0xB)
+/* online: what somebody of the match found or did goes to this hero too, for good: a hero who falls later keeps it */
+void pc_hero_gains(s32 pidx, s32 kind, s32 idx) {
+    Player *p = &players[pidx];
+    PlayerCharSave *c = &p->save.stuff[p->character], *b = &p->save_backup.stuff[p->character];
+    s32 show = p->state == 1 || p->state == 4;
+    if (p->character == 2 && p->hidden_code == player_sumner_desc) {
+        return;
+    }
+    switch (kind) {
+    case NET_GAIN_CRYSTAL:
+        if (c->crystals[idx] >= 0 && c->crystals[idx] < MAX_CRYSTALS[idx]) {
+            b->crystals[idx] = ++c->crystals[idx];
+        }
+        break;
+    case NET_GAIN_GARG:
+        if (c->garg_items[idx] >= 0 && c->garg_items[idx] < max_garg_items[idx]) {
+            b->garg_items[idx] = ++c->garg_items[idx];
+        }
+        break;
+    case NET_GAIN_RUNE:
+        if (show && !((p->runes | c->runes) & (1 << idx))) {
+            add_got_it(pidx, 10, idx);
+        }
+        p->runes |= 1 << idx;
+        c->runes |= 1 << idx;
+        b->runes |= 1 << idx;
+        break;
+    case NET_GAIN_SHARD:
+        p->shards |= 1 << idx;
+        c->shards |= 1 << idx;
+        b->shards |= 1 << idx;
+        break;
+    case NET_GAIN_LEGEND:
+        if (show && !(c->legend_items & (1 << idx))) {
+            add_got_it(pidx, 13, idx);
+        }
+        c->legend_items |= 1 << idx;
+        b->legend_items |= 1 << idx;
+        break;
+    case NET_GAIN_WAVE:
+        p->save.waves[p->character][idx >> 8] |= 1 << (idx & 0xFF);
+        p->save_backup.waves[p->character][idx >> 8] |= 1 << (idx & 0xFF);
+        break;
+    }
+    if ((kind == NET_GAIN_CRYSTAL || kind == NET_GAIN_GARG) && show) {
+        add_got_it(pidx, kind == NET_GAIN_GARG ? 16 : 15, idx);
+        p->got_type = kind == NET_GAIN_GARG ? idx + 0x100 : idx;
+        p->got_timer = 3.0f;
+    }
+}
+#endif
+
+#ifndef PLATFORM_PC
+#define GAINS(p, original) (original)
+#endif
 s32 PlayerHasShard(s32 pidx, s32 wldidx);
 s32 PlayerHasRune(s32 pidx, s32 runeidx);
 s32 PlayerHasAllCrystals(s32 pidx, s32 idx);
@@ -126,7 +205,12 @@ void TowerSetStartPos(void) {
 static inline s32 PlayerHasLegendItemCopy(s32 wldidx) {
     s32 i;
     Player *p;
-    for (i = 0; i < 4; i++) {
+#ifdef PLATFORM_PC
+    if (net_progress() != NULL) {   /* online: the whole party's */
+        return (net_progress()->legend_items & (1 << wldidx)) != 0;
+    }
+#endif
+    for (i = 0; i < MAX_PLAYERS; i++) {
         p = players + i;
         if (p->state != 0 && (p->save.stuff[p->character].legend_items & (1 << wldidx))) {
             return 1;
@@ -135,13 +219,17 @@ static inline s32 PlayerHasLegendItemCopy(s32 wldidx) {
     return 0;
 }
 
+#ifndef offsetof
+#define offsetof(type, memb) ((u32) & ((type*)0)->memb)
+#endif
+
 void DoWaveEndAudio(void) {
     s32 *obj;
     if (CurWorld == 5 || CurWorld == 8) {
         return;
     }
     if (QuestItem != NULL && (obj = *(s32 **)QuestItem, obj[0] == 1) && obj[1] == 0xD) {
-        if (!PlayerHasLegendItemCopy(((s32 *)QuestItem)[0xE0 / 4])) {
+        if (!PlayerHasLegendItemCopy(((s32 *)QuestItem)[offsetof(Item, data.powerup.value) / 4])) {
             AudioMissedLegend();
         }
     } else if (RuneItem != NULL) {
@@ -159,8 +247,19 @@ static inline s32 AnyPlayerHasAllCrystalsCopy(s32 id) {
 
     Player *p;
 
-    for (i = 0; i < 4; i++) {
+#ifdef PLATFORM_PC
+    if (net_progress() != NULL) {   /* online: the host's */
+        s32 n = net_progress()->crystals[id];
+        return n < 0 || n >= MAX_CRYSTALS[id];
+    }
+#endif
+    for (i = 0; i < MAX_PLAYERS; i++) {
         p = &players[i];
+#ifdef PLATFORM_PC
+        if (i != pc_leader()) {
+            continue;
+        }
+#endif
         if (p->state != 0) {
             if (PlayerHasAllCrystals(i, id) != 0) {
                 return 1;
@@ -216,7 +315,7 @@ s32 PlayersGiveSecretCoin(void) {
         return 0;
     }
     f = 60.0f;
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         p = players + i;
         if (p->state == 1) {
             p->got_count++;
@@ -228,7 +327,7 @@ s32 PlayersGiveSecretCoin(void) {
         }
     }
     if (unlock) {
-        for (i = 0; i < 4; i++) {
+        for (i = 0; i < MAX_PLAYERS; i++) {
             p = players + i;
             if (p->state == 1) {
                 p->save.class_unlock |= 1 << (id - 8);
@@ -251,9 +350,13 @@ void PlayersSetWaveFinished(s32 wld, s32 lvl) {
     LastFinishedWorld = wld;
     LastFinishedLevel = lvl;
     LoadWorldData((wld << 8) | (lvl & 0xFF));
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         Player *p = &players[i];
+#ifdef PLATFORM_PC
+        if (p->state == 1 || p->state == 4 || p->state == 5 || p->state == 0xB) {   /* whoever fell gets the level too */
+#else
         if (p->state == 1 || p->state == 4 || p->state == 5) {
+#endif
             if (level_data->rune > 0) {
                 s32 n = level_data->rune;
                 Player *c = (Player *)((u8 *)p + p->character * sizeof(PlayerCharSave));
@@ -277,6 +380,9 @@ void PlayersSetWaveFinished(s32 wld, s32 lvl) {
             p->save.waves[p->character][wld] |= 1 << lvl;
         }
     }
+#ifdef PLATFORM_PC
+    net_wave_finished(wld, lvl);
+#endif
 }
 
 
@@ -303,8 +409,19 @@ s32 AnyPlayerHasAllGargItems(s32 idx) {
     if (idx > 2) {
         idx = 2;
     }
-    for (i = 0; i < 4; i++) {
+#ifdef PLATFORM_PC
+    if (net_progress() != NULL) {   /* online: the host's */
+        v = net_progress()->garg_items[idx];
+        return v < 0 || v >= max_garg_items[idx];
+    }
+#endif
+    for (i = 0; i < MAX_PLAYERS; i++) {
         p = &players[i];
+#ifdef PLATFORM_PC
+        if (i != pc_leader()) {
+            continue;
+        }
+#endif
         if (p->state != 0) {
             if (p->state == 0) {
                 status = 0;
@@ -346,23 +463,36 @@ void PlayerGiveGargItem(s32 pidx, s32 idx) {
     s32 i;
     s32 end;
     Player *p;
+#ifdef PLATFORM_PC
+    if (net_gain(NET_GAIN_GARG, idx)) {   /* online: for every hero of the match */
+        return;
+    }
+#endif
     if (pidx < 0) {
         pidx = 0;
-        end = 3;
+        end = MAX_PLAYERS - 1;
     } else {
         end = pidx;
     }
     for (i = pidx; i <= end; i++) {
         p = &players[i];
-        if (p->state == 1 || p->state == 4) {
+        if (GAINS(p, p->state == 1 || p->state == 4)) {
             if ((s32)p->save.stuff[p->character].garg_items[idx] >= 0 && p->save.stuff[p->character].garg_items[idx] < max_garg_items[idx]) {
                 p->save.stuff[p->character].garg_items[idx]++;
                 if (CurWorld == 0xD) {
                     p->save_backup.stuff[p->character].garg_items[idx]++;
                 }
             }
+#ifdef PLATFORM_PC
+            if (DOWN(p)) {
+                continue;   /* counted, but nothing to show */
+            }
+#endif
             p->got_type = idx + 0x100;
             p->got_timer = 3.0f;
+#ifdef PLATFORM_PC
+            add_got_it(i, 16, idx);   /* above every hero, not only the finder */
+#endif
         }
     }
 }
@@ -374,8 +504,19 @@ s32 AnyPlayerHasAllCrystals(s32 idx) {
     s32 max = 0;
     s32 v;
     s32 status;
-    for (i = 0; i < 4; i++) {
+#ifdef PLATFORM_PC
+    if (net_progress() != NULL) {   /* online: the host's */
+        v = net_progress()->crystals[idx];
+        return v < 0 || v >= MAX_CRYSTALS[idx];
+    }
+#endif
+    for (i = 0; i < MAX_PLAYERS; i++) {
         p = &players[i];
+#ifdef PLATFORM_PC
+        if (i != pc_leader()) {
+            continue;
+        }
+#endif
         if (p->state != 0) {
             if (p->state == 0) {
                 status = 0;
@@ -442,23 +583,36 @@ void PlayerGiveCrystal(s32 pidx, s32 idx) {
     s32 i;
     s32 end;
     Player *p;
+#ifdef PLATFORM_PC
+    if (net_gain(NET_GAIN_CRYSTAL, idx)) {   /* online: for every hero of the match */
+        return;
+    }
+#endif
     if (pidx < 0) {
         pidx = 0;
-        end = 3;
+        end = MAX_PLAYERS - 1;
     } else {
         end = pidx;
     }
     for (i = pidx; i <= end; i++) {
         p = &players[i];
-        if (p->state == 1 || p->state == 4) {
+        if (GAINS(p, p->state == 1 || p->state == 4)) {
             if ((s32)p->save.stuff[p->character].crystals[idx] >= 0 && p->save.stuff[p->character].crystals[idx] < MAX_CRYSTALS[idx]) {
                 p->save.stuff[p->character].crystals[idx]++;
                 if (CurWorld == 0xD) {
                     p->save_backup.stuff[p->character].crystals[idx]++;
                 }
             }
+#ifdef PLATFORM_PC
+            if (DOWN(p)) {
+                continue;   /* counted, but nothing to show */
+            }
+#endif
             p->got_type = idx;
             p->got_timer = 3.0f;
+#ifdef PLATFORM_PC
+            add_got_it(i, 15, idx);   /* above every hero, not only the finder */
+#endif
         }
     }
 }
@@ -469,7 +623,7 @@ void PlayerUseLegendItem(s32 pidx, s32 wldidx) {
     Player *p;
     if (pidx < 0) {
         pidx = 0;
-        end = 3;
+        end = MAX_PLAYERS - 1;
     } else {
         end = pidx;
     }
@@ -483,15 +637,20 @@ void PlayerGiveLegendItem(s32 pidx, s32 wldidx) {
     s32 i;
     s32 end;
     Player *p;
+#ifdef PLATFORM_PC
+    if (net_gain(NET_GAIN_LEGEND, wldidx)) {   /* online: for every hero of the match */
+        return;
+    }
+#endif
     if (pidx < 0) {
         pidx = 0;
-        end = 3;
+        end = MAX_PLAYERS - 1;
     } else {
         end = pidx;
     }
     for (i = pidx; i <= end; i++) {
         p = &players[i];
-        if (p->state == 1 || p->state == 4) {
+        if (GAINS(p, p->state == 1 || p->state == 4)) {
             p->save.stuff[p->character].legend_items |= 1 << wldidx;
         }
     }
@@ -501,9 +660,14 @@ s32 PlayerHasLegendItem(s32 pidx, s32 wldidx) {
     s32 i;
     s32 end;
     Player *p;
+#ifdef PLATFORM_PC
+    if (pidx < 0 && net_progress() != NULL) {
+        return (net_progress()->legend_items & (1 << wldidx)) != 0;
+    }
+#endif
     if (pidx < 0) {
         pidx = 0;
-        end = 3;
+        end = MAX_PLAYERS - 1;
     } else {
         end = pidx;
     }
@@ -525,15 +689,20 @@ void PlayerGiveShard(s32 pidx, s32 wldidx) {
     s32 i;
     s32 end;
     Player *p;
+#ifdef PLATFORM_PC
+    if (net_gain(NET_GAIN_SHARD, wldidx)) {   /* online: for every hero of the match */
+        return;
+    }
+#endif
     if (pidx < 0) {
         pidx = 0;
-        end = 3;
+        end = MAX_PLAYERS - 1;
     } else {
         end = pidx;
     }
     for (i = pidx; i <= end; i++) {
         p = &players[i];
-        if (p->state == 1) {
+        if (GAINS(p, p->state == 1)) {
             p->shards |= 1 << wldidx;
         }
     }
@@ -545,18 +714,31 @@ s32 PlayerHasShard(s32 pidx, s32 wldidx) {
     Player *p;
     s32 mask = 0;
     u16 bit;
+#ifdef PLATFORM_PC
+    s32 net_all = pidx < 0;
+#endif
     if (pidx < 0) {
         pidx = 0;
-        end = 3;
+        end = MAX_PLAYERS - 1;
     } else {
         end = pidx;
     }
     for (i = pidx; i <= end; i++) {
         p = &players[i];
+#ifdef PLATFORM_PC
+        if (net_all && i != pc_leader()) {
+            continue;
+        }
+#endif
         if (p->state != 0) {
             mask |= p->save.stuff[p->character].shards | p->shards;
         }
     }
+#ifdef PLATFORM_PC
+    if (net_all && net_progress() != NULL) {
+        mask = net_progress()->shards;
+    }
+#endif
     if (wldidx < 0) {
         return (u16)mask;
     }
@@ -575,15 +757,25 @@ void PlayerGiveRune(s32 pidx, s32 runeidx) {
     s32 i;
     s32 end;
     Player *p;
+#ifdef PLATFORM_PC
+    if (net_gain(NET_GAIN_RUNE, runeidx)) {   /* online: for every hero of the match */
+        return;
+    }
+#endif
     if (pidx < 0) {
         pidx = 0;
-        end = 3;
+        end = MAX_PLAYERS - 1;
     } else {
         end = pidx;
     }
     for (i = pidx; i <= end; i++) {
         p = &players[i];
-        if (p->state == 1 || p->state == 4) {
+        if (GAINS(p, p->state == 1 || p->state == 4)) {
+#ifdef PLATFORM_PC
+            if (!DOWN(p) && !((p->runes | p->save.stuff[p->character].runes) & (1 << runeidx))) {
+                add_got_it(i, 10, runeidx);   /* above every hero who did not have it */
+            }
+#endif
             p->runes |= 1 << runeidx;
         }
     }
@@ -595,18 +787,31 @@ s32 PlayerHasRune(s32 pidx, s32 runeidx) {
     Player *p;
     s32 mask = 0;
     u16 bit;
+#ifdef PLATFORM_PC
+    s32 net_all = pidx < 0;
+#endif
     if (pidx < 0) {
         pidx = 0;
-        end = 3;
+        end = MAX_PLAYERS - 1;
     } else {
         end = pidx;
     }
     for (i = pidx; i <= end; i++) {
         p = &players[i];
+#ifdef PLATFORM_PC
+        if (net_all && i != pc_leader()) {
+            continue;
+        }
+#endif
         if (p->state != 0) {
             mask |= p->save.stuff[p->character].runes | p->runes;
         }
     }
+#ifdef PLATFORM_PC
+    if (net_all && net_progress() != NULL) {
+        mask = net_progress()->runes;
+    }
+#endif
     if (runeidx < 0) {
         return (u16)mask;
     }
@@ -643,14 +848,18 @@ void TowerNeedCrystalsMsg(s32 pmask, s32 idx) {
 
 
 static inline void SumnerGhostStart(void) {
-    u32 h;
+    uptr h;
 
-    if (SumnerGhostNode == 0 && (h = (u32)AtreeMatch(item_anim, "WIZARD", 0)) != 0) {
+    if (SumnerGhostNode == 0 && (h = (uptr)AtreeMatch(item_anim, "WIZARD", 0)) != 0) {
         SumnerGhostAtree.root = (anode *)AtreeInit((atreeheader *)h, &SumnerGhostAtree, 0, 0xC00880);
-        SumnerGhostNode = (u32)MBNewNode((mbnode *)(s32)MBObjectParentNode, unitmat, 1);
+        SumnerGhostNode = (uptr)MBNewNode((mbnode *)(sptr)MBObjectParentNode, unitmat, 1);
         MBNodeSetParent((mbnode *)SumnerGhostAtree.root->node, (mbnode *)SumnerGhostNode);
     }
 }
+
+#ifdef PLATFORM_PC
+static NetProgress pc_tower_shown;   /* online: what the tower shows of the host's progress (pc_tower_follow) */
+#endif
 
 void TowerCheckMessages(s32 start) {
     s32 i;
@@ -694,12 +903,12 @@ void TowerCheckMessages(s32 start) {
 
                 WindowCamActivate(1);
                 sumner_event_showitem = (u8 *)FindExit(0x500);
-                MBTreeSetAlpha((mbnode *)(s32)((Item *)sumner_event_showitem)->objgrp.node, 0xFF, 1);
+                MBTreeSetAlpha((mbnode *)(sptr)((Item *)sumner_event_showitem)->objgrp.node, 0xFF, 1);
                 obj = (worldobj *)(u8 *)FindWorldObject("L1XPLIGHTRAY01");
                 if (obj != NULL) {
-                    MBTreeClearFlags((mbnode *)(s32)obj->nodeptr, 2, 0);
+                    MBTreeClearFlags((mbnode *)(sptr)obj->nodeptr, 2, 0);
                 }
-                sumner_event_shownode = (s32)obj->nodeptr;
+                sumner_event_shownode = (sptr)obj->nodeptr;
                 MBTreeSetAlpha((mbnode *)sumner_event_shownode, 0xFF, 1);
                 sumner_event_timer = 180;
                 sumner_event_flag = 116;
@@ -724,7 +933,7 @@ void TowerCheckMessages(s32 start) {
             break;
         case 21:
             sumner_event_showitem = (u8 *)FindExit(0x600);
-            MBTreeSetAlpha((mbnode *)(s32)((Item *)sumner_event_showitem)->objgrp.node, 0xFF, 1);
+            MBTreeSetAlpha((mbnode *)(sptr)((Item *)sumner_event_showitem)->objgrp.node, 0xFF, 1);
             if (trig_cam_delay <= 4 && trig_cam_hold <= 4) {
                 RuneCamActivate(0);
                 sumner_event_shownode = 0;
@@ -767,7 +976,7 @@ void TowerCheckMessages(s32 start) {
                 RuneCamActivate(2);
                 ActivateSpecialTrigger(0xFF, 0);
                 sumner_event_showitem = (u8 *)FindExit(0x803);
-                MBTreeSetAlpha((mbnode *)(s32)((Item *)sumner_event_showitem)->objgrp.node, 0xFF, 1);
+                MBTreeSetAlpha((mbnode *)(sptr)((Item *)sumner_event_showitem)->objgrp.node, 0xFF, 1);
                 sumner_event_shownode = 0;
                 sumner_event_timer = 180;
                 sumner_event_flag = 136;
@@ -787,7 +996,7 @@ void TowerCheckMessages(s32 start) {
                 alpha = sumner_event_timer * 255 / 180;
                 MBTreeSetAlpha((mbnode *)sumner_event_shownode, alpha, 1);
                 if (sumner_event_showitem != NULL) {
-                    MBTreeSetAlpha((mbnode *)(s32)((Item *)sumner_event_showitem)->objgrp.node, alpha, 1);
+                    MBTreeSetAlpha((mbnode *)(sptr)((Item *)sumner_event_showitem)->objgrp.node, alpha, 1);
                 }
             }
             break;
@@ -806,15 +1015,28 @@ void TowerCheckMessages(s32 start) {
         u16 trig2;
         u32 k;
 
-        for (i = 0; i < 4; i++) {
+        for (i = 0; i < MAX_PLAYERS; i++) {
             Player *p = &players[i];
             if (p->state != 0 && p->hidden_code != player_sumner_desc) {
-                held |= p->shards;
-                prev |= p->save_backup.stuff[p->character].shards;
+#ifdef PLATFORM_PC
+                if (i == pc_leader())   /* everybody keeps theirs, below; the tower shows player 1's */
+#endif
+                {
+                    held |= p->shards;
+                    prev |= p->save_backup.stuff[p->character].shards;
+                }
                 p->save.stuff[p->character].shards |= p->shards;
                 p->save_backup.stuff[p->character].shards |= p->shards;
             }
         }
+#ifdef PLATFORM_PC
+        if (net_progress() != NULL) {
+            held = net_progress()->shards;
+            prev = net_progress()->shards_seen;
+            net_progress()->shards_seen |= held;
+            pc_tower_shown.shards_seen |= held;
+        }
+#endif
         trig = held & (held ^ prev);
         for (k = 1; k < 9; k++) {
             if (trig & (1 << k)) {
@@ -828,15 +1050,28 @@ void TowerCheckMessages(s32 start) {
                 break;
             }
         }
-        for (j = 0; j < 4; j++) {
+        for (j = 0; j < MAX_PLAYERS; j++) {
             Player *p = &players[j];
             if (p->state != 0 && p->hidden_code != player_sumner_desc) {
-                held2 |= p->runes;
-                prev2 |= p->save_backup.stuff[p->character].runes;
+#ifdef PLATFORM_PC
+                if (j == pc_leader())   /* everybody keeps theirs, below; the tower shows player 1's */
+#endif
+                {
+                    held2 |= p->runes;
+                    prev2 |= p->save_backup.stuff[p->character].runes;
+                }
                 p->save.stuff[p->character].runes |= p->runes;
                 p->save_backup.stuff[p->character].runes |= p->runes;
             }
         }
+#ifdef PLATFORM_PC
+        if (net_progress() != NULL) {
+            held2 = net_progress()->runes;
+            prev2 = net_progress()->runes_seen;
+            net_progress()->runes_seen |= held2;
+            pc_tower_shown.runes_seen |= held2;
+        }
+#endif
         trig2 = held2 & (held2 ^ prev2);
         for (j = 0; j < 13; j++) {
             if (trig2 & (1 << j)) {
@@ -889,8 +1124,13 @@ void TowerCheckMessages(s32 start) {
 
         for (j = 0; j < 3; j++) {
             num_garg_items[j] = 0;
-            for (n = 0; n < 4; n++) {
+            for (n = 0; n < MAX_PLAYERS; n++) {
                 Player *p = &players[n];
+#ifdef PLATFORM_PC
+                if (n != pc_leader()) {
+                    continue;
+                }
+#endif
                 if (p->state != 0 && p->hidden_code != player_sumner_desc) {
                     s32 v = p->save.stuff[p->character].garg_items[j];
                     s32 cur = num_garg_items[j];
@@ -899,11 +1139,20 @@ void TowerCheckMessages(s32 start) {
                     }
                 }
             }
+#ifdef PLATFORM_PC
+            if (net_progress() != NULL) {
+                num_garg_items[j] = net_progress()->garg_items[j];
+                if (num_garg_items[j] == MAX_GARG_ITEMS[j]) {
+                    net_progress()->garg_items[j] = -1;
+                    pc_tower_shown.garg_items[j] = -1;   /* it opens when a hero comes to it */
+                }
+            }
+#endif
             if (num_garg_items[j] == MAX_GARG_ITEMS[j]) {
                 s32 h = FindScrollMessage(0, "UnlockSection");
 
                 ScrollMessageBox(-1, h, j, AudioGargSpeech(j));
-                for (n = 0; n < 4; n++) {
+                for (n = 0; n < MAX_PLAYERS; n++) {
                     Player *p = &players[n];
                     if (p->save.stuff[p->character].garg_items[j] == MAX_GARG_ITEMS[j]) {
                         p->save.stuff[p->character].garg_items[j] = -1;
@@ -916,8 +1165,13 @@ void TowerCheckMessages(s32 start) {
         for (j = 0; j < 8; j++) {
             if (MAX_CRYSTALS[j] != 0) {
                 num_crystals[j] = 0;
-                for (n = 0; n < 4; n++) {
+                for (n = 0; n < MAX_PLAYERS; n++) {
                     Player *p = &players[n];
+#ifdef PLATFORM_PC
+                    if (n != pc_leader()) {
+                        continue;
+                    }
+#endif
                     if (p->state != 0 && p->hidden_code != player_sumner_desc) {
                         s32 v = p->save.stuff[p->character].crystals[j];
                         s32 cur = num_crystals[j];
@@ -926,11 +1180,20 @@ void TowerCheckMessages(s32 start) {
                         }
                     }
                 }
+#ifdef PLATFORM_PC
+                if (net_progress() != NULL) {
+                    num_crystals[j] = net_progress()->crystals[j];
+                    if (num_crystals[j] == MAX_CRYSTALS[j]) {
+                        net_progress()->crystals[j] = -1;
+                        pc_tower_shown.crystals[j] = -1;
+                    }
+                }
+#endif
                 if (num_crystals[j] == MAX_CRYSTALS[j]) {
                     s32 h = FindScrollMessage(0, "UnlockLevel");
 
                     ScrollMessageBox(-1, h, j, AudioCrystalSpeech(j));
-                    for (n = 0; n < 4; n++) {
+                    for (n = 0; n < MAX_PLAYERS; n++) {
                         Player *p = &players[n];
                         if (p->save.stuff[p->character].crystals[j] == MAX_CRYSTALS[j]) {
                             p->save.stuff[p->character].crystals[j] = -1;
@@ -947,7 +1210,7 @@ void TowerCheckMessages(s32 start) {
 
 static inline void ClearTimers(void) {
     s32 i;
-    for (i = 0; i < 8; i++) {
+    for (i = 0; i < (s32)(sizeof(tower_door_mtime) / sizeof(tower_door_mtime[0])); i++) {
         tower_door_mtime[i] = 0.0f;
     }
     for (i = 0; i < 3; i++) {
@@ -1042,6 +1305,69 @@ static inline void SpawnRuneIcon(worldobj *obj, const char *name, void *info) {
     AddIcon(obj, name, info);
 }
 
+#ifdef PLATFORM_PC
+void pc_show_exits(void);   /* items.c */
+/* the tower was entered with this progress, before it was the party's (net_game.c take_tower) */
+void pc_tower_shows(const NetProgress *own) {
+    pc_tower_shown = *own;
+}
+/* online, every frame in the tower (net_game.c): the host has more open than this tower shows (a guest was in it alone before). What it
+ * opens is opened here as EnterTower would have, and exits only the guest had are shut. Gates that stand open can't be shut: take_tower */
+void pc_tower_follow(void) {
+    static u8 info[0x10];
+    const NetProgress *n = net_progress();
+    worldobj *w;
+    s32 k, more;
+    if (n == NULL || CurWorld != 13 || DemoMode != 0 || memcmp(n, &pc_tower_shown, sizeof *n) == 0) {
+        return;
+    }
+    for (k = 0; k < 3; k++) {
+        if (n->garg_items[k] < 0 && pc_tower_shown.garg_items[k] >= 0) {
+            ActivateSpecialTrigger(k + 0x65, 1);
+            if (k == 2) {
+                ActivateSpecialTrigger(0x68, 1);
+                ActivateSpecialTrigger(0xC7, 1);
+            }
+        }
+    }
+    for (k = 0; k < 8; k++) {
+        if (MAX_CRYSTALS[k] != 0 && n->crystals[k] < 0 && pc_tower_shown.crystals[k] >= 0) {
+            ActivateSpecialTrigger(k, 1);
+        }
+    }
+    more = n->shards_seen & ~pc_tower_shown.shards_seen;
+    if (more != 0 && (w = FindWorldObject("L1WINDOWFRAME")) != NULL) {
+        for (k = 1; k < 9; k++) {
+            if (more & (1 << k)) {
+                sprintf(tbuf, "SHARD%d", k);
+                SpawnShardIcon(w, tbuf, info);
+            }
+        }
+    }
+    if ((n->shards_seen & 0x1FE) == 0x1FE && (w = FindWorldObject("L1XPLIGHTRAY01")) != NULL) {
+        MBTreeClearFlags((mbnode *)w->nodeptr, 2, 0);
+    }
+    more = n->runes_seen & ~pc_tower_shown.runes_seen;
+    if (more != 0 && (w = FindWorldObject("L1RUNEPLACE")) != NULL) {
+        for (k = 0; k < 12; k++) {
+            if (more & (1 << k)) {
+                sprintf(tbuf, "RUNE%d", k + 1);
+                SpawnRuneIcon(w, tbuf, info);
+            }
+        }
+    }
+    if (more & 0x1000) {
+        ActivateSpecialTrigger(0xFF, 1);
+        if ((w = FindWorldObject("L1RUNE13")) != NULL) {
+            SpawnRuneIcon(w, "RUNE13", info);
+        }
+    }
+    pc_show_exits();
+    HideExits();
+    pc_tower_shown = *n;
+}
+#endif
+
 void EnterTower(void) {
     s32 level;
     u8 info[0x10];
@@ -1064,6 +1390,9 @@ void EnterTower(void) {
         level = GetWorldOrderCopy(v);
     }
     SetPlayerStartPos(level);
+#ifdef PLATFORM_PC
+    trials_tower_start(TowerStartPos >= 0);
+#endif
     TowerStartPos = -1;
     tower_haveall_mtime = 1.0 + Time;
     ClearTimers();
@@ -1071,15 +1400,25 @@ void EnterTower(void) {
     {
         s32 k;
         for (k = 0; k < 3; k++) {
-            for (j = 0; j < 4; j++) {
+            for (j = 0; j < MAX_PLAYERS; j++) {
                 if (DemoMode != 0) {
                     break;
                 }
+#ifdef PLATFORM_PC
+                if (j != pc_leader()) {
+                    continue;
+                }
+#endif
                 if (PlayerHasAllGargItems(j, k) == 2) {
                     break;
                 }
             }
-            if (j < 4) {
+#ifdef PLATFORM_PC
+            if (net_progress() != NULL && DemoMode == 0) {
+                j = net_progress()->garg_items[k] < 0 ? 0 : MAX_PLAYERS;
+            }
+#endif
+            if (j < MAX_PLAYERS) {
                 ActivateSpecialTrigger(k + 0x65, 1);
                 if (k == 2) {
                     ActivateSpecialTrigger(0x68, 1);
@@ -1095,15 +1434,25 @@ void EnterTower(void) {
             s32 n;
             s32 lv = WorldOrder[k];
             if (t != 0) {
-                for (n = 0; n < 4; n++) {
+                for (n = 0; n < MAX_PLAYERS; n++) {
                     if (DemoMode != 0 && (lv == 7 || lv == 10 || lv == 11)) {
                         break;
                     }
+#ifdef PLATFORM_PC
+                    if (n != pc_leader()) {
+                        continue;
+                    }
+#endif
                     if (PlayerHasAllCrystalsCopy(n, k, t) == 2) {
                         break;
                     }
                 }
-                if (n < 4) {
+#ifdef PLATFORM_PC
+                if (net_progress() != NULL && DemoMode == 0) {
+                    n = net_progress()->crystals[k] < 0 ? 0 : MAX_PLAYERS;
+                }
+#endif
+                if (n < MAX_PLAYERS) {
                     ActivateSpecialTrigger(k, 1);
                 }
             }
@@ -1113,8 +1462,13 @@ void EnterTower(void) {
     m = 0;
     {
         s32 q;
-        for (q = 0; q < 4; q++) {
+        for (q = 0; q < MAX_PLAYERS; q++) {
             Player *p = &players[q];
+#ifdef PLATFORM_PC
+            if (q != pc_leader()) {
+                continue;
+            }
+#endif
             if (p->state != 0) {
                 if (p->hidden_code == player_sumner_desc) {
                     m = 0x7FE;
@@ -1124,6 +1478,11 @@ void EnterTower(void) {
             }
         }
     }
+#ifdef PLATFORM_PC
+    if (net_progress() != NULL) {
+        m = net_progress()->shards_seen;
+    }
+#endif
     if ((u16)m != 0) {
         worldobj *obj = FindWorldObject("L1WINDOWFRAME");
         if (obj != NULL) {
@@ -1144,8 +1503,13 @@ void EnterTower(void) {
     }
 
     m = 0;
-    for (j = 0; j < 4; j++) {
+    for (j = 0; j < MAX_PLAYERS; j++) {
         Player *p = &players[j];
+#ifdef PLATFORM_PC
+        if (j != pc_leader()) {
+            continue;
+        }
+#endif
         if (p->state != 0) {
             if (p->hidden_code == player_sumner_desc) {
                 m = 0x1FFF;
@@ -1154,6 +1518,11 @@ void EnterTower(void) {
             }
         }
     }
+#ifdef PLATFORM_PC
+    if (net_progress() != NULL) {
+        m = net_progress()->runes_seen;
+    }
+#endif
     m = (u16)m;
     if (m != 0) {
         worldobj *obj;
@@ -1187,6 +1556,11 @@ void EnterTower(void) {
         }
     }
     HideExits();
+#ifdef PLATFORM_PC
+    if (net_progress() != NULL) {
+        pc_tower_shown = *net_progress();
+    }
+#endif
     TowerCheckMessages(1);
 }
 
@@ -1201,7 +1575,7 @@ void TowerInit(void) {
 
     if (TowerCounter == 0) {
         TowerNewPlayer = 1;
-        for (i = 0; i < 4; i++) {
+        for (i = 0; i < MAX_PLAYERS; i++) {
             p = players + i;
             if (p->state != 0) {
                 for (j = 0; j < 16; j++) {
@@ -1211,6 +1585,11 @@ void TowerInit(void) {
                 }
             }
         }
+#ifdef PLATFORM_PC
+        if (net_progress() != NULL && net_progress()->veterans) {
+            TowerNewPlayer = 0;
+        }
+#endif
     } else {
         TowerNewPlayer = 0;
     }
@@ -1277,7 +1656,7 @@ void SumnerDoSpeech(void) {
         return;
     }
     if (sumner_pidx >= 0) {
-        for (i = 0; i < 4; i++) {
+        for (i = 0; i < MAX_PLAYERS; i++) {
             if (sumner_plyr_newlevel[i] > 0) {
                 flag = 1;
             }
@@ -1301,7 +1680,7 @@ void SumnerDoSpeech(void) {
         }
         sumner_cam_active = 1;
     }
-    for (i = 0, p = players; i < 4; i++, p++) {
+    for (i = 0, p = players; i < MAX_PLAYERS; i++, p++) {
         p->timer_idle1 = 0;
         p->timer_idle2 = 0;
     }
@@ -1310,15 +1689,20 @@ void SumnerDoSpeech(void) {
     if (i >= 0) {
         if (sumner_pidx >= 0) {
             scale = 0.667f;
-            while ((i = sumner_pidx) < 4) {
+            while ((i = sumner_pidx) < MAX_PLAYERS) {
                 if (sumner_plyr_newlevel[i] > 0) {
                     char *name3;
                     s32 level;
 
                     p = &players[i];
                     fmt = GetScrollText(-1, 0x18, 0, &font);
+#ifdef PLATFORM_PC
+                    name = pc_color_word(p->class_id, 0);
+                    name2 = pc_class_word(p->character, 0);
+#else
                     name = GetStringText(0x16, p->class_id, 0);
                     name2 = GetStringText(0x17, p->character, 0);
+#endif
                     level = p->level / 10;
                     if (p->level == 99) {
                         name3 = GetStringText(0x15, 0, 0);
@@ -1335,7 +1719,7 @@ void SumnerDoSpeech(void) {
                         SfxSetParent(sumner_plyr_fxidx, p->node);
                     }
                     if (sumner_plyr_fxidx2 < 0 && time >= 270) {
-                        sumner_plyr_fxidx2 = StartGemFX(0, gem_color[p->class_id]);
+                        sumner_plyr_fxidx2 = StartGemFX(0, gem_color[BASE_COLOR(p->class_id)]);
                         SfxSetParent(sumner_plyr_fxidx2, p->node);
                     }
                     if (done != 0 && time >= 360 && AudioSoundPlaying(sumner_plyr_sidx) == 0) {
@@ -1353,7 +1737,7 @@ void SumnerDoSpeech(void) {
                     sumner_pidx++;
                 }
             }
-            if (sumner_pidx == 4) {
+            if (sumner_pidx == MAX_PLAYERS) {
                 sumner_pidx = -1;
             }
         } else {
@@ -1426,7 +1810,7 @@ void SumnerSpeechEnd(void) {
 
     if (SumnerGhostNode != 0) {
         AtreeDelete(&SumnerGhostAtree);
-        SumnerGhostNode = (u32)MBRemoveNode((mbnode *)SumnerGhostNode, 1);
+        SumnerGhostNode = (uptr)MBRemoveNode((mbnode *)SumnerGhostNode, 1);
     }
     TriggerCameraEnd();
     sumner_cam_active = 0;
@@ -1491,7 +1875,7 @@ void SumnerSpeechEnd(void) {
             }
             WindowCamActivate(0);
             if ((obj = (worldobj *)FindWorldObject("L1XPLIGHTRAY01")) != NULL) {
-                MBTreeSetFlags((mbnode *)(s32)obj->nodeptr, 2, 0);
+                MBTreeSetFlags((mbnode *)(sptr)obj->nodeptr, 2, 0);
             }
             if (PlayerHasShard(-1, 0x1FE)) {
                 MBTreeSetAlpha(((Item *)FindExit(0x500))->objgrp.node, 0xFF, 1);
@@ -1523,7 +1907,7 @@ s32 SumnerLevelSpeechStart(void) {
         return 0;
     }
     p = players;
-    for (i = 0; i < 4; i++, p++) {
+    for (i = 0; i < MAX_PLAYERS; i++, p++) {
         slot = &sumner_plyr_newlevel[i];
         *slot = 0;
         if (p->state != 0 && p->hidden_code != player_sumner_desc) {
@@ -1584,7 +1968,7 @@ void SumnerInit(void) {
     void *h;
 
     SumnerAtree.root = (anode *)AtreeInit(AtreeMatch(item_anim, "GWIZ", 0), &SumnerAtree, 0, 0x800);
-    SumnerNode = (u32)MBNewNode((mbnode *)(s32)MBObjectParentNode, unitmat, 1);
+    SumnerNode = (uptr)MBNewNode((mbnode *)(sptr)MBObjectParentNode, unitmat, 1);
     MBNodeSetParent((mbnode *)SumnerAtree.root->node, (mbnode *)SumnerNode);
     if ((h = FindLookoutParam(0)) != 0) {
         CopyMat4((f32 *)h, (f32 *)SumnerNode);

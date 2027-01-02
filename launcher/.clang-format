@@ -1,0 +1,13 @@
+# The launcher's code style: clang-format -i src\ui*.c src\ui.h
+BasedOnStyle: LLVM
+IndentWidth: 4
+ColumnLimit: 130
+SortIncludes: Never
+AllowShortFunctionsOnASingleLine: All
+AllowShortIfStatementsOnASingleLine: WithoutElse
+AllowShortLoopsOnASingleLine: true
+AllowShortBlocksOnASingleLine: Empty
+AllowShortCaseLabelsOnASingleLine: true
+Cpp11BracedListStyle: false
+IndentPPDirectives: None
+MaxEmptyLinesToKeep: 1

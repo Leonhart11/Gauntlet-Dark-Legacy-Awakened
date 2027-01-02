@@ -48,6 +48,12 @@ struct item;        /* pickup item spawned by an effect */
 struct atreeheader; /* Xbox atreeheader (0x38), defined in code/game/atree.h */
 
 /* Effect / SFX kind. `Effect.type` selects the def-table row. */
+#ifdef PLATFORM_PC
+#define MAX_EFFECTS 1024 /* more than eight heroes, their enemies and a boss start at once */
+#else
+#define MAX_EFFECTS 64
+#endif
+
 typedef enum fx_type {
     FX_NONE = 0,
     FX_HIT = 1,
@@ -147,8 +153,13 @@ typedef enum fx_type {
     FX_DEATH_HEALTH = 95,
     FX_DEATH_EXP = 96,
     FX_CUSTOM1 = 97,
+#ifdef PLATFORM_PC /* each player has some of his own */
+    FX_CUSTOM_LAST = 599,
+    MAXEFFECTTYPES = 600
+#else
     FX_CUSTOM_LAST = 217,
     MAXEFFECTTYPES = 218
+#endif
 } fx_type;
 
 /* Damage class + modifier bitmask. `Effect.damagetype` combines a base class
@@ -269,8 +280,8 @@ struct item;
 struct ThrowMagicFxVec;
 
 /* -- module globals -- */
-extern Effect Effects[64];              /* live effect pool */
-extern EffectHeader EffectHeaders[218]; /* resolved effect definitions */
+extern Effect Effects[MAX_EFFECTS];              /* live effect pool */
+extern EffectHeader EffectHeaders[MAXEFFECTTYPES]; /* resolved effect definitions */
 extern EffectInfoRow EffectInfo[80];
 extern s32 NumEffects;
 extern s32 NumCustomEffects;
@@ -320,7 +331,7 @@ s32 StartFXTree(void *atreehdr, f32 *pos, s32 flags, s32 mbflags, f32 maxlen);
 s32 StartFXSub(s32 type, f32 *pos, s32 flags, s32 mbflags, f32 maxlen);
 s32 StartFXMat(s32 fxtype, u8 *mat);
 s32 StartFXNoLoop(s32 fx, f32 *pos);
-s32 StartFXMissile(s32 fx, s32 pos, f32 *vel, s32 flags, s32 fxhit, s32 killsound, s32 wallsnd, f32 maxlen);
+s32 StartFXMissile(s32 fx, sptr pos, f32 *vel, s32 flags, s32 fxhit, s32 killsound, s32 wallsnd, f32 maxlen);
 s32 StartHealFx(u8 *mat, s32 fx);
 s32 StartDeathFX(void *parent, s32 lvl, s32 mbflags);
 s32 StartGenHitFx(u8 *mat, s32 type, s32 die);
@@ -332,7 +343,7 @@ s32 StartBagFX(f32 *pos, struct item *item, f32 speed);
 s32 StartEnterFX(f32 *pos);
 s32 StartBlockFX(s32 idx, f32 maxlen);
 s32 StartComboFX(f32 *pos, s32 idx1, s32 idx2);
-s32 StartLevelUpFX(s32 pos, s32 idx);
+s32 StartLevelUpFX(sptr pos, s32 idx);
 s32 StartShieldFX(f32 *pos, s32 dmgtype, s32 owner, f32 amt, f32 rad);
 s32 StartMagicHealFX(f32 *pos, f32 rad);
 s32 StartMagicPlayerFX(f32 *pos);

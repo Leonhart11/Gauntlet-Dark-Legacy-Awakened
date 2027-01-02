@@ -18,6 +18,7 @@ extern "C" {
  */
 
 struct iteminfo;
+struct Critter;
 struct mbnode;
 struct Player;
 struct item;
@@ -294,12 +295,12 @@ typedef struct item {
 extern iteminfo* chest_gold_info;
 extern void* ItemRootNode;
 /* per-player see-thru state (player.c do_see_thru, abort_player) */
-extern struct atree seethru_atree[4];
-extern struct mbnode* seethru_node[4];
-extern s32 seethru_parent[4];
-extern Item* seethru_chest[4];
-extern s32 seethru_contents[4];
-extern void* seethru_frame[4];
+extern struct atree seethru_atree[MAX_PLAYERS];
+extern struct mbnode* seethru_node[MAX_PLAYERS];
+extern sptr seethru_parent[MAX_PLAYERS];
+extern Item* seethru_chest[MAX_PLAYERS];
+extern s32 seethru_contents[MAX_PLAYERS];
+extern void* seethru_frame[MAX_PLAYERS];
 extern worldobj* item_wobjs[150];
 extern f32 RunePos[3];
 extern LOOKOUT Lookouts[20];
@@ -401,6 +402,9 @@ void print_item_info(f32 *pos);
 LOOKOUT* FindLookoutParam(s32 id);
 Item *AddItemSub(void *info, void *mat);
 void PlaceItem(Item *item);
+#ifdef PLATFORM_PC
+void pc_place_dropped(Item *item);
+#endif
 void SetSafeRock(Item *item);
 struct atreeheader *AtreeMatchAnyHeader(char *desc, s32 checkene);
 s32 ClosestStartPos(f32 *pos);
@@ -423,6 +427,9 @@ void SetItemGeo(Item *item, void *header, char *name, u32 mbflags);
 int WeaponCheckItemCollision(Item *item, int pidx);
 void *add_arrow(int color, int on, int flip, f32 *pyr, f32 *pos, f32 *tmat);
 s32 OnWobj(void *wobj, s32 check_enemies);
+#ifdef PLATFORM_PC
+s32 pc_trigger_held(const Item *item);   /* works only while somebody stands on it */
+#endif
 Item *find_closest_item(f32 *pos, f32 rad, s32 type, f32 *mindist, f32 *mindist2);
 void generate_single(Item *item, s32 algorithm, s32 must);
 void get_info_type(iteminfo *info, s32 *typep, s32 *subtypep, s32 *valuep, s32 *propertyp, char **desc);
@@ -455,6 +462,12 @@ extern TRANSMITTER *StartTransmitter;
 extern TRANSMITTER *StartAttTransmitter;
 extern TRANSMITTER *CrystalCam;
 
+#ifdef PLATFORM_PC
+#define JUNK_GOLD 25          /* what a hero loses who takes junk; the original gives 10 */
+#define JUNK_NOTHING 0x10000  /* add_got_it: junk taken by a hero without gold */
+#define GOT_STOLEN 17         /* add_got_it: gold a pickpocket took, below 0 */
+s32 pc_item_gold(Item *item); /* items.c: the gold in a treasure or an open gold chest; junk: below 0 */
+#endif
 void HealItem(Item *item, struct Player *pp, f32 frac);
 Item *WeaponItemCollide(f32 rad, f32 *startp, f32 *endp, f32 *colp, s32 all, s32 pidx);
 

@@ -74,15 +74,30 @@ public:
 extern "C" {
 /* .bss 0x80321440 (symbols.txt calls its first 0x100 bytes gDTextColorRamp): clamp table,
  * 0 below / identity / 0xFF above, plus a 5-bit -> 8-bit ramp. gDTextBuf points at the middle. */
+#ifdef PLATFORM_PC
+/* one table here: as three, the outer two are only ever written, so the compiler drops them, and a color past
+ * 0 or 255 is read from whatever lies beside the middle one (neon pink spots in the movies) */
+static u8 sClamp[0x300];
+#define sClampLow (sClamp)
+#define sClampMid (sClamp + 0x100)
+#define sClampHigh (sClamp + 0x200)
+#else
 static u8 sClampLow[0x100];
 static u8 sClampMid[0x100];
 static u8 sClampHigh[0x100];
+#endif
 static u8 sRamp5[0x20];
 u8* gDTextBuf = sClampMid;
 u32 gDTextInitCount;
 }
 
 extern "C" {
+#ifdef PLATFORM_PC
+/* little-endian reads: the PC is little-endian itself, so these are plain (unaligned) loads */
+u32 ReadF32LE(u8* src) { u32 v; memcpy(&v, src, 4); return v; }
+u32 ReadU32LE(u8* src) { u32 v; memcpy(&v, src, 4); return v; }
+u16 ReadU16LE(u8* src) { u16 v; memcpy(&v, src, 2); return v; }
+#else
 u32 ReadF32LE(u8* src) {
     u32 val;
     u8* dst = (u8*)&val;
@@ -113,6 +128,7 @@ u16 ReadU16LE(u8* src) {
     dst[1] = src[0];
     return val;
 }
+#endif
 }
 
 Codec::Codec() {

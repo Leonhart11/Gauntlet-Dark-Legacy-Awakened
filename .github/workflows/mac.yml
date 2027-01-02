@@ -1,0 +1,99 @@
+# Builds the Mac app and tries it on one Apple Silicon Mac. It starts ONLY by hand: Actions, Mac package, Run workflow. No push
+# starts it. Linux comes first, because its minutes cost far less than a Mac's. Results go to the branches result-linux and result-mac, where git alone can fetch them.
+name: Mac package
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: mac
+  cancel-in-progress: true
+env:
+  RECOMP_LOBBY: http://127.0.0.1:9
+  SDL_AUDIODRIVER: dummy
+  SDL_DMG: https://github.com/libsdl-org/SDL/releases/download/release-2.32.10/SDL2-2.32.10.dmg
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v4
+      - run: mkdir -p result && sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends clang lld llvm libgl-dev libsdl2-dev && python3 -m venv zig
+      - name: compiles and links for both kinds of Mac
+        run: |
+          git clone -q --depth 1 -b release-2.32.10 https://github.com/libsdl-org/SDL sdl      # its headers also know a Mac, Ubuntu's do not
+          for v in 0.15.2 0.14.1; do        # zig has a Mac's headers; the first version that works is enough
+            zig/bin/pip -q install ziglang==$v || continue
+            z=$(echo $PWD/zig/lib/python3*/site-packages/ziglang); ls $z/lib/libc/include | grep any- || true
+            bad=
+            for a in arm64 x86_64; do
+              python3 port/build_unix.py --mac $a --clean --launcher --sdl $PWD/sdl/include --zig $z > result/compile-$a-zig$v.txt 2>&1 || bad=1
+              cp build/mac/$a/build.log result/build-$a-zig$v.log || true
+            done
+            tail -n 25 result/compile-*-zig$v.txt
+            if [ -z "$bad" ]; then exit 0; fi
+          done
+          touch result/failed
+      - name: the game's checks on Linux
+        run: python3 port/tools/check.py --linux-only --keep 2>&1 | tee result/check-linux.txt || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: linux-logs, path: build/check/runs, retention-days: 1 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: linux-files, path: build/check/files, retention-days: 1 }
+      - name: results
+        if: always()
+        run: |
+          cd result && git init -q && git add -A && git -c user.name=build -c user.email=build@localhost commit -q -m "$GITHUB_SHA $GITHUB_JOB"
+          git push -q -f "https://x-access-token:${{ github.token }}@github.com/$GITHUB_REPOSITORY" HEAD:refs/heads/result-$GITHUB_JOB
+      - run: test ! -e result/failed
+
+  mac:
+    needs: linux
+    runs-on: macos-15
+    timeout-minutes: 40
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v4
+      - name: the package
+        timeout-minutes: 15
+        run: |
+          mkdir -p result
+          curl -fsSL --retry 3 -o SDL2.dmg "$SDL_DMG"
+          python3 port/tools/mac_key.py --stand-in stand-in.json
+          GDL_LOBBY_KEYS=$PWD/stand-in.json python3 port/tools/package_mac.py --sdl-dmg SDL2.dmg --out dist 2>&1 | tee result/package.txt
+          cp dist/*.zip result/ && shasum -a 256 dist/*.zip | tee -a result/package.txt
+      - name: results so far
+        if: always()
+        run: |
+          for a in arm64 x86_64; do cp build/mac/$a/build.log result/build-$a.log 2>/dev/null || true; done
+          rm -rf result/.git && cd result && git init -q && git add -A && git -c user.name=build -c user.email=build@localhost commit -q -m "$GITHUB_SHA $GITHUB_JOB"
+          git push -q -f "https://x-access-token:${{ github.token }}@github.com/$GITHUB_REPOSITORY" HEAD:refs/heads/result-$GITHUB_JOB
+      - name: another match list put in as on the PC, for the checks (a made-up key)
+        run: |
+          echo '{"url":"https://made-up.invalid","use":1,"keys":{"1":"'$(printf '5a%.0s' {1..32})'"},"reports":"https://also-made-up.invalid"}' > made-up.json
+          mkdir filled && python3 port/tools/mac_key.py dist/*.zip "filled/$(basename dist/*.zip)" --keys made-up.json 2>&1 | tee result/key-tool.txt
+      - uses: actions/download-artifact@v4
+        with: { name: linux-logs, path: linux-runs }
+      - uses: actions/download-artifact@v4
+        with: { name: linux-files, path: build/check/files }
+      - name: the finished app, set up and started
+        timeout-minutes: 14
+        continue-on-error: true
+        run: python3 port/tools/check_mac_app.py filled/*.zip --out result/app-test 2>&1 | tee result/check-app.txt
+      - name: the game's checks
+        timeout-minutes: 12
+        continue-on-error: true
+        run: |
+          python3 port/tools/package_mac.py --sdl-dmg SDL2.dmg --headers sdl-headers
+          python3 port/tools/check.py --mac arm64 --sdl sdl-headers --reference linux-runs 2>&1 | tee result/check-mac.txt
+      - name: results
+        if: always()
+        run: |
+          for a in arm64 x86_64; do cp build/mac/$a/build.log result/build-$a.log 2>/dev/null || true; done
+          cp -r build/check/runs result/runs 2>/dev/null || true      # to compare with the Linux logs
+          rm -rf result/.git && cd result && git init -q && git add -A && git -c user.name=build -c user.email=build@localhost commit -q -m "$GITHUB_SHA $GITHUB_JOB"
+          git push -q -f "https://x-access-token:${{ github.token }}@github.com/$GITHUB_REPOSITORY" HEAD:refs/heads/result-$GITHUB_JOB

@@ -17,6 +17,11 @@
 
 /* C library call game/libc.h lacks */
 long time(long* t);
+#ifdef PLATFORM_PC
+u32 host_seed(void); /* -seed N: a test run that can be repeated exactly; 0: the clock */
+/* not into t: on Linux time() writes 8 bytes and a long here has 4 */
+#define time(t) (host_seed() != 0 ? (long) host_seed() : time(NULL))
+#endif
 
 
 /* Xbox PB_UTILS.OBJ names: FirstTime (u8, initialised; seeds on first use),
@@ -110,7 +115,11 @@ u32 pbGetTime(void)
 
 u32 pbPulseTime(void)
 {
+#ifdef PLATFORM_PC /* the bus clock word at 0x800000F8 is the variable __OSBusClock on the PC */
+    sSeconds = OSGetTime() / (s64) (__OSBusClock / 4 / 1000);
+#else
     sSeconds = OSGetTime() / (s64) (*(u32*) 0x800000F8 / 4 / 1000);
+#endif
     sCPUTime = sSeconds * 300000;
     sTime = ((u64) (u32) sSeconds * 15720 + 500) / 1000;
     if (pbMeasureLoad) {

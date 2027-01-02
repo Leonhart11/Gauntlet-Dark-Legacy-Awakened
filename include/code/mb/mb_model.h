@@ -12,7 +12,7 @@ extern "C" {
 #endif
 
 /* Per-slot background load progress: Xbox struct modelinfo (0x18; model_info
- * is modelinfo[21] there too; Xbox names objects, textures, lightmaps, state,
+ * is modelinfo[MAX_MODELS] there too; Xbox names objects, textures, lightmaps, state,
  * done, counter). */
 typedef struct MBBgLoadInfo {
     /* 0x00 */ struct fileinfo *objRead;
@@ -127,12 +127,22 @@ typedef struct MODELHEADER {
     /* 0x80 */ struct PbTextureObject *texinfo; /* Xbox u32 *: GX texture objects
                                                  * after the MBRomTexture table */
     /* 0x84 */ u32 Unused[7];
+#ifdef PC_PTR8
+    u8 *file;                            /* objects.ngc as read, with textures.ngc after it */
+#endif
 } MODELHEADER;
+
+/* where a model's file is read: at its header, except with 8-byte pointers, where the header is a native copy */
+#ifdef PC_PTR8
+#define MODEL_FILE(header) ((header)->file)
+#else
+#define MODEL_FILE(header) (header)
+#endif
 
 extern s32 model_count;
 extern s32 bg_model;
-extern MBBgLoadInfo model_info[21];
-extern char model_name[21][0x20];
+extern MBBgLoadInfo model_info[MAX_MODELS];
+extern char model_name[MAX_MODELS][0x20];
 extern s32 lock_model_count[4];
 extern s32 mb_model_unused[7];
 

@@ -42,6 +42,10 @@
 #include "code/game/gamemain.h"
 #include "code/mb/vsprintf.h"
 #include "game/libc.h"
+#ifdef PLATFORM_PC
+#include "../../../port/host/net_game.h"
+#include "../../../port/host/trials.h"
+#endif
 
 struct map_data {
     f32 offset[2];
@@ -52,9 +56,9 @@ struct map_data {
 /* ---- world animation: the part of Xbox animheader (0x1C) used here; worldinfo.h
  * only forward-declares it ---- */
 struct animheader {
-    /* 0x00 */ s32 CompressAng;
-    /* 0x04 */ s32 CompressPos;
-    /* 0x08 */ s32 CompressUnit;
+    /* 0x00 */ sptr CompressAng;
+    /* 0x04 */ sptr CompressPos;
+    /* 0x08 */ sptr CompressUnit;
     /* 0x0C */ u8 *blocks;
 };
 
@@ -106,7 +110,7 @@ f32 diff_mul_tab[3] = { 0.667f, 1.0f, 1.5f };
  * use (critter.c, enemy.c, sounds.c), in order of first reference (see
  * LoadGauntWorldDone). */
 static char tbuf[0x40];
-static s32 world_data_wad[3];
+static MBWAD world_data_wad;
 static worldobj *lightning_wobj[4];
 static f32 lightning_time[4];
 static char lightning_desc[0x20];
@@ -139,10 +143,10 @@ void ResolveWorldData(void);
 void DoWorldAnimation(void);
 void PrintWorldMemSizes(void);
 
-struct worldanim *FindWobjWanim(s32 wobj) {
+struct worldanim *FindWobjWanim(sptr wobj) {
     s32 i;
     struct worldanim *entry;
-    s32 idx = (wobj - (s32)WorldInfo.wobjs) / 60;
+    s32 idx = (wobj - (sptr)WorldInfo.wobjs) / (s32)sizeof(worldobj);
 
     for (i = 0; i < WorldInfo.nworldanims; i++) {
         entry = &WorldInfo.worldanims[i];
@@ -217,7 +221,7 @@ s32 WorldExplosion(f32 *pos) {
         sound = 0x16;
         flags = 0x21;
     }
-    handle = StartFXMissile(sound, (s32)pos, NULL, 0x2B, 0, 4, 0, 0.0f);
+    handle = StartFXMissile(sound, (sptr)pos, NULL, 0x2B, 0, 4, 0, 0.0f);
     SfxSetDamage(handle, flags, 0, 50.0f, rad, 0.0f);
     ScaleFX(handle, scale, 1.0f, scale);
     AudioWorldExplosion(pos);
@@ -295,7 +299,7 @@ s32 LoadGauntWorldDone(s32 p, s32 abort) {
         }
         break;
     case 12: {
-        u32 *res = &enemy_anim[gLevelEnemyIds[enemy_typeidx]];
+        uptr *res = &enemy_anim[gLevelEnemyIds[enemy_typeidx]];
         if (*res != 0) {
             GetEnemyDir(tdir, gLevelEnemyIds[enemy_typeidx], gLevelEnemyVariant[enemy_typeidx]);
             load_model_read = StartFileRead(tdir, "anim", 0, FileSize(tdir, "anim"), (void *)*res, BGLoadFile);
@@ -720,6 +724,20 @@ void world_update(void) {
 static inline void InitPlayerQuestState(s32 i) {
     Player *p = &players[i];
 
+#ifdef PLATFORM_PC
+    if (trials_rush()) {   /* the boss rush uses up nobody's legendary item */
+        p->quest_state = 0;
+        return;
+    }
+    if (net_progress() != NULL) {   /* online: the same hero on every PC */
+        p->quest_state = i == net_quest_hero();
+        if (net_quest_hero() >= 0) {
+            QuestItemState = 1;
+            QuestItemTimer = 0.0f;
+        }
+        return;
+    }
+#endif
     if (p->state == 1 || p->state == 5 || p->state == 3) {
         if (QuestItemState != 0) {
             p->quest_state = 0;
@@ -757,7 +775,7 @@ void GauntWorldInit(void) {
     start_enemyinfo = 0;
     if (BossType >= 0 && BossType < 0x2B) {
         QuestItemState = 0;
-        for (i = 0; i < 4; i++) {
+        for (i = 0; i < MAX_PLAYERS; i++) {
             InitPlayerQuestState(i);
         }
     }
@@ -792,6 +810,14 @@ void GauntWorldInit(void) {
             break;
         }
     }
+#ifdef PLATFORM_PC
+    {
+        int trials_need_death(void);   /* trials.c, the random portal: not every level brings him */
+        if (trials_need_death() && enemy_loaded[0x1E] == 0) {
+            LoadEnemy(0x1E, 1);
+        }
+    }
+#endif
     start = BytesFree();
     if (!(game_mode & 0x8000)) {
         LoadWeapons();
@@ -807,7 +833,7 @@ void GauntWorldInit(void) {
     SetupEnemyTexMods();
     SetupWeaponPowerupTexMods();
     SetupItemTexMods();
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         SetupPlayerTexMods(i);
     }
     InitEffects();
@@ -870,7 +896,7 @@ void PrintWorldMemSizes(void) {
      * unless `counts` stays */
     typedef struct {
         char tbuf[0x40];               /* 0x00 */
-        s32 world_data_wad[3];         /* 0x40 */
+        MBWAD world_data_wad;          /* 0x40 */
         worldobj *lightning_wobj[4];   /* 0x4C */
         f32 lightning_time[4];         /* 0x5C */
         char lightning_desc[0x20];     /* 0x6C */
@@ -881,7 +907,9 @@ void PrintWorldMemSizes(void) {
         s32 gEnemyTypeToId[8];         /* 0x12C */
         s32 id[8];                     /* 0x14C gLevelEnemyIds */
     } ScratchView;
+#ifndef PLATFORM_PC
     ScratchView *p = (ScratchView *)tbuf;
+#endif
     s32 i;
     s32 total;
 
@@ -897,6 +925,17 @@ void PrintWorldMemSizes(void) {
         LogfilePrintf("WORLDANIM:     %8d\n", worldanim_mem_size);
         LogfilePrintf("ITEMS:         %8d\n", item_mem_size);
         LogfilePrintf("WEAPONS:       %8d\n", weap_mem_size);
+#ifdef PLATFORM_PC /* the arrays aren't next to each other here */
+        for (i = 0; i < 8; i++) {
+            total += enemy_mem_size[i];
+        }
+        LogfilePrintf("ENEMIES:       %8d\n", total);
+        for (i = 0; i < 8; i++) {
+            if (gLevelEnemyIds[i] >= 0 && enemy_mem_size[i] >= 0) {
+                LogfilePrintf("  %-8s %8d\n", enemy_names[gLevelEnemyIds[i]], enemy_mem_size[i]);
+            }
+        }
+#else
         for (i = 0; i < 8; i++) {
             s32 *counts = p->memUsed;
             total += ((s32 *)counts)[i];
@@ -907,6 +946,7 @@ void PrintWorldMemSizes(void) {
                 LogfilePrintf("  %-8s %8d\n", enemy_names[p->id[i]], p->memUsed[i]);
             }
         }
+#endif
         LogfilePrintf("               --------\n");
         LogfilePrintf("TOTAL:         %8d\n", mem_count);
         print_world_mem_sizes = 0;
@@ -1238,6 +1278,9 @@ s32 LoadValidWave(s32 wave, s32 enabledonly) {
 #define TAG(s) (((s)[0] << 24) | ((s)[1] << 16) | ((s)[2] << 8) | (s)[3])
 
 static inline u32 SwapU32(u32 src) {
+#ifdef PLATFORM_PC /* the files are little-endian (PS2 tools), as the PC is: nothing to swap */
+    return src;
+#endif
     u32 val;
     u8 *s = (u8 *)&src;
     u8 *d = (u8 *)&val;
@@ -1276,6 +1319,9 @@ void LoadWorldData(s32 wave) {
                         u8 ok = MBSetupWad(table, sWorldDataBufs[i]);
 
                         world_data = MBGetFromWad(table, TAG("WRLD"), &world_data_num);
+#ifdef PC_PTR8
+                        world_data = pc_native_get(world_data, 1, sizeof(struct world_data), 0x38, "28 p7");
+#endif
                         if (ok) {
                             world_data->type = SwapU32(world_data->type);
                             world_data->bosskey = SwapU16(world_data->bosskey);
@@ -1293,9 +1339,16 @@ void LoadWorldData(s32 wave) {
                         world_data->sounds = MBGetFromWad(table, TAG("SNDS"), NULL);
                         world_data->maps = MBGetFromWad(table, TAG("MAPS"), NULL);
                         world_data->bosscams = MBGetFromWad(table, TAG("BCAM"), NULL);
+#ifdef PC_PTR8
+                        world_data->levels = pc_native_get(world_data->levels, world_data->numlevels, sizeof(struct level_data), 0x10C, "96 p4 156");
+#endif
                         world_data_type = id;
                         world_data_idx = i;
+#ifdef PC_PTR8
+                        if (0) { /* nothing to swap, and the parts' addresses no longer give their sizes */
+#else
                         if (ok) {
+#endif
                             s32 n;
                             s32 j;
                             s32 k;
@@ -1304,10 +1357,10 @@ void LoadWorldData(s32 wave) {
                             for (n = 0; n < world_data->numlevels; n++) {
                                 struct level_data *a = &world_data->levels[n];
 
-                                a->camera = (struct camera_data *)SwapU32((u32)a->camera);
-                                a->audio = (struct audio_data *)SwapU32((u32)a->audio);
-                                a->mapdata = (struct map_data *)SwapU32((u32)a->mapdata);
-                                a->bosscam = (struct bosscam_data *)SwapU32((u32)a->bosscam);
+                                a->camera = (struct camera_data *)SwapU32((uptr)a->camera);
+                                a->audio = (struct audio_data *)SwapU32((uptr)a->audio);
+                                a->mapdata = (struct map_data *)SwapU32((uptr)a->mapdata);
+                                a->bosscam = (struct bosscam_data *)SwapU32((uptr)a->bosscam);
                                 a->flags = SwapU32(a->flags);
                                 a->enabled = SwapU16(a->enabled);
                                 a->setup = SwapU16(a->setup);
@@ -1367,14 +1420,14 @@ void LoadWorldData(s32 wave) {
                                 p->vol = SwapU16(p->vol);
                                 p->pri = SwapU16(p->pri);
                             }
-                            count = ((u32)world_data->bosscams - (u32)world_data->enemies) / sizeof(enemy_data);
+                            count = ((uptr)world_data->bosscams - (uptr)world_data->enemies) / sizeof(enemy_data);
                             for (n = 0; n < count; n++) {
                                 enemy_data *q = &world_data->enemies[n];
 
                                 q->type = SwapU32(q->type);
                                 q->subtype = SwapU32(q->subtype);
                             }
-                            count = ((u32)world_data->sounds - (u32)world_data->cameras) / sizeof(struct camera_data);
+                            count = ((uptr)world_data->sounds - (uptr)world_data->cameras) / sizeof(struct camera_data);
                             for (n = 0; n < count; n++) {
                                 struct camera_data *r = &world_data->cameras[n];
 
@@ -1406,7 +1459,7 @@ void LoadWorldData(s32 wave) {
                                     r->max[j] = SwapF32(r->max[j]);
                                 }
                             }
-                            count = ((u32)world_data->maps - (u32)world_data->audio) / sizeof(struct audio_data);
+                            count = ((uptr)world_data->maps - (uptr)world_data->audio) / sizeof(struct audio_data);
                             for (n = 0; n < count; n++) {
                                 struct audio_data *s = &world_data->audio[n];
 
@@ -1419,7 +1472,7 @@ void LoadWorldData(s32 wave) {
                                     s->nparts[j] = SwapU16(s->nparts[j]);
                                 }
                             }
-                            count = ((u32)world_data->levels - (u32)world_data->maps) / sizeof(struct map_data);
+                            count = ((uptr)world_data->levels - (uptr)world_data->maps) / sizeof(struct map_data);
                             for (n = 0; n < count; n++) {
                                 struct map_data *t = &world_data->maps[n];
 
@@ -1432,7 +1485,7 @@ void LoadWorldData(s32 wave) {
                                     }
                                 }
                             }
-                            count = ((u32)world_data->cameras - (u32)world_data->bosscams) / sizeof(struct bosscam_data);
+                            count = ((uptr)world_data->cameras - (uptr)world_data->bosscams) / sizeof(struct bosscam_data);
                             for (n = 0; n < count; n++) {
                                 struct bosscam_data *u = &world_data->bosscams[n];
 

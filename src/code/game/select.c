@@ -32,6 +32,13 @@
 /* ---- end of va_list support ---- */
 #include "game/mbobject.h"
 #include "code/game/player.h"
+#ifdef PLATFORM_PC
+#include "../../../port/host/rewards.h"
+#endif
+#ifdef PLATFORM_PC
+#include "../../../port/host/net_game.h"
+#include "../../../port/host/cols.h"
+#endif
 
 /* ---- boss-requirement table (.data 0x80121DD8, 12 x 0x24) ---- */
 typedef struct WORLDSELTAB {
@@ -90,8 +97,13 @@ s32 sel_activate_loadsave(s32 player, s32 mode);
 /* ------------------------------------------------------------------ */
 
 s32 check_active_players(void);
+#ifdef PLATFORM_PC
+static s32 sel_xpos[MAX_PLAYERS] = { 0x000, 0x080, 0x100, 0x180, 0x200, 0x280, 0x300, 0x380 };
+static u32 sel_rgb[MAX_PLAYERS] = { 0x00FFFF80, 0x008080FF, 0x00FF8080, 0x0080FF80, 0x0080FFF0, 0x00D880FF, 0x00FFA870, 0x00FFFFFF };
+#else
 static s32 sel_xpos[4] = { 0x000, 0x080, 0x100, 0x180 };
 static u32 sel_rgb[4] = { 0x00FFFF80, 0x008080FF, 0x00FF8080, 0x0080FF80 };
+#endif
 static BlitPlacement sel_bg_pos[11] = {
     { 0x00, 0x000, 9 },
     { 0x00, 0x100, 9 },
@@ -134,7 +146,7 @@ static OPTMENU_ENTRY sel_yesno_entries[3] = {
     { "No", 1007 },
     { 0 },
 };
-static OPTMENU sel_menus[4] = { 0 };
+static OPTMENU sel_menus[MAX_PLAYERS] = { 0 };
 static OPTMENU sel_def_menu = {
     0, 1.0f, 0, -64, -128, -1, -1, sel_new_entries, 0xC00, 0,
     sel_rgb_off, sel_rgb_on, sel_rgb_hi, 0.667f, 0, 0.033f, -16,
@@ -155,12 +167,38 @@ WORLDSELTAB worldseltab[12] = {
 };
 
 /* Xbox SELECT.OBJ sel_bg: same size (0x210) and .bss position; drawn at sel_bg_pos. */
-static BlitEntry sel_bg[4][11];
-static OPTMENU_ENTRY sel_file_entries[4][9];
-static OPTMENU_ENTRY sel_vmu_entries[1];
-static char sel_vmu_buf[0x5C];
+/* (setup_vmu_entries ends sel_vmu_entries one entry past its end, in sel_vmu_buf: GC_ORDERED_BSS keeps the GameCube order on the PC) */
+static BlitEntry sel_bg[MAX_PLAYERS][11] GC_ORDERED_BSS(gdlsel, 01);
+static OPTMENU_ENTRY sel_file_entries[MAX_PLAYERS][9] GC_ORDERED_BSS(gdlsel, 02);
+static OPTMENU_ENTRY sel_vmu_entries[1] GC_ORDERED_BSS(gdlsel, 03);
+static char sel_vmu_buf[0x5C] GC_ORDERED_BSS(gdlsel, 04);
+#ifdef PLATFORM_PC
+static OPTMENU_ENTRY pc_file_entries[MAX_PLAYERS][11];  /* the Load/Save list page (pc_setup_file_entries) */
+static s32 pc_file_page[MAX_PLAYERS];
+/* deleting a saved hero (motion_state PC_SEL_DELETE, from the Load list): who, as the question names them, and whether the
+   list opens at that hero again */
+#define PC_SEL_DELETE 16
+static struct { s32 file, back; char name[9], cls[12], level[12]; } pc_del[MAX_PLAYERS];
+/* renaming one (PC_SEL_RENAME, from there too): who and what is typed, apart from the Player, whose own name DoGetName works on.
+   sel_step below 0: told is on the screen */
+#define PC_SEL_RENAME 17
+#define PC_FILE_RENAME 2002   /* Y, or a click on "Rename" (options.c) */
+enum { REN_FAILED, REN_TAKEN, REN_CODE };
+static struct { s32 file, told, len, tail; char was[9], name[8]; } pc_ren[MAX_PLAYERS];
+static s32 pc_file_choice(s32 pidx, s32 f);
+static s32 pc_setup_file_entries(Player *pp, s32 emptyok);
+void OSPanic(const char* file, int line, const char* msg, ...);
+__attribute__((constructor)) static void pc_check_sel_block(void) {
+    if (!GC_AT_OFFSET(sel_vmu_entries, sizeof(OPTMENU_ENTRY), sel_vmu_buf) ||
+        !GC_AT_OFFSET(sel_file_entries, sizeof(sel_file_entries), sel_vmu_entries))
+        OSPanic("select.c", 0, "select block layout differs from the GameCube");
+}
+#endif
 
 /* .sdata, in definition order. All names except select_model are Xbox SELECT.OBJ data names. */
+#ifdef PLATFORM_PC
+#define PC_COLOR_ROW 20 /* the hero pick's "Color" line stands this far above its "Hero" line; the numbers move up for it */
+#endif
 s32 sel_attr_pos[2] = { 0x54, 0xA2 };
 s32 sel_attr_text_font = 7;
 f32 sel_attr_text_scale = 0.5f;
@@ -366,6 +404,10 @@ void setup_tex(s32 pnum, s32 idx, s32 mbflags, s32 hide, const char *fmt, ...) {
     r = MBOX_FindTexture_Err(desc, 0, 1);
     e = &sel_bg[pnum][idx];
     MBBlitSetTex(e->handle, r, 0);
+#ifdef PLATFORM_PC
+    /* the heroes in the new colours */
+    ((MBBlit *)e->handle)->recolor = strncmp(desc, "S12_", 4) == 0 && strlen(desc) == 11 && strcmp(desc + 8, player_color_uc[players[pnum].class_id & (NUM_COLORS - 1)]) == 0 ? players[pnum].class_id : 0;
+#endif
     MBBlitSetHide(e->handle, hide);
     MBBlitSetSize(e->handle, -1, -1);
     MBBlitSetFlags(e->handle, -1, mbflags);
@@ -385,7 +427,7 @@ void hide_select_blits(s32 pidx, s32 all) {
 
     if (pidx < 0) {
         start = 0;
-        end = 3;
+        end = MAX_PLAYERS - 1;
     } else {
         start = end = pidx;
     }
@@ -412,7 +454,13 @@ void init_player_select(s32 fromtower)
     s32 j;
     Player* p;
     u8 _spare[32];
+#ifdef PLATFORM_PC
+    PC_COLS(PC_COLS_SCREEN);
+#endif
 
+#ifdef PLATFORM_PC
+    net_menu_screen();
+#endif
     BGMusicStop();
     save_file_size = saveFileSize();
     game_mode = MG_PLAYER_SELECT;
@@ -428,7 +476,7 @@ void init_player_select(s32 fromtower)
         TowerSetStartPos();
         PlayersRestoreHealth();
     }
-    for (i = 0, p = players; i < 4; i++, p++) {
+    for (i = 0, p = players; i < MAX_PLAYERS; i++, p++) {
         if (!(active_players & (1 << i))) {
             inactivate_player(i);
         }
@@ -460,7 +508,7 @@ void init_player_select(s32 fromtower)
     LoadTowerAndSelect();
     InitCamera(0);
     check_active_players();
-    for (i = 0, p = players; i < 4; i++, p++) {
+    for (i = 0, p = players; i < MAX_PLAYERS; i++, p++) {
         for (j = 0; j < 11; j++) {
             sel_bg[i][j].handle = (void*)MBNewBlit(0, 0, sel_bg_pos[j].x + sel_xpos[i], sel_bg_pos[j].y, -1, -1);
             MBBlitSetHide(sel_bg[i][j].handle, 1);
@@ -469,8 +517,8 @@ void init_player_select(s32 fromtower)
         }
         p->exit_dest = game_wave;
         if (!(Options.skip & 1)) {
-            setup_tex(i, 0, 0, 0, "S1_plyr%d", i + 1);
-            setup_tex(i, 1, 0, 0, "S2_plyr%d", i + 1);
+            setup_tex(i, 0, 0, 0, "S1_plyr%d", PLAYER_PIC(i));
+            setup_tex(i, 1, 0, 0, "S2_plyr%d", PLAYER_PIC(i));
             setup_tex(i, 9, 0x4000, 0, "S1_border");
             setup_tex(i, 10, 0x4000, 0, "S2_border");
             update_class_spec(i);
@@ -513,24 +561,24 @@ void update_class_spec(s32 num)
     setup_player_display(num);
     setup_tex(num, 2, 0, 0, "S12_WEAP_%s",
               player_desc_uc[pl->character & 7]);
-    boff = num * 132;
+    boff = num * (11 * (s32)sizeof(BlitEntry));
     eWeap = blitBase;
     eWeap += boff;
     /* BlitEntry handles 2, 7, 6, 5, 8 of this player. `eX += off` inside the dereference gives the
      * original's lwzu (load with update); indexing sel_bg loads without the update. */
-    MBBlitSetSize(*(void**)(eWeap += 24), -1, 320);
+    MBBlitSetSize(*(void**)(eWeap += 2 * sizeof(BlitEntry)), -1, 320);
     eA = blitBase;
     eA += boff;
-    MBBlitSetHide(*(void**)(eA += 84), 1);
+    MBBlitSetHide(*(void**)(eA += 7 * sizeof(BlitEntry)), 1);
     eB = blitBase;
     eB += boff;
-    MBBlitSetHide(*(void**)(eB += 72), 1);
+    MBBlitSetHide(*(void**)(eB += 6 * sizeof(BlitEntry)), 1);
     eC = blitBase;
     eC += boff;
-    MBBlitSetHide(*(void**)(eC += 60), 1);
+    MBBlitSetHide(*(void**)(eC += 5 * sizeof(BlitEntry)), 1);
     eD = blitBase;
     eD += boff;
-    MBBlitSetHide(*(void**)(eD += 96), 1);
+    MBBlitSetHide(*(void**)(eD += 8 * sizeof(BlitEntry)), 1);
 
     if (game_mode == MG_PLAYER_SELECT) {
         switch (pl->state) {
@@ -607,6 +655,9 @@ static inline void draw_white_text(s32 x, s32 y, s32 font, char* text, f32 scale
     DrawTextScaled(x, y, font, 0xFFFFFF, scale, text);
 }
 
+#ifdef PLATFORM_PC
+#include "../../../port/host/prestige.h"
+#endif
 void update_class_attr(s32 ii) {
     s32 i;
     Player* p = &players[ii];
@@ -652,7 +703,15 @@ void update_class_attr(s32 ii) {
                     attval[2] = atts->armor_add + (info->armor_min + bonus);
                     attval[3] = atts->magic_add + (info->magic_min + bonus);
                     for (i = 0; i < 4; i++) {
+#ifdef PLATFORM_PC
+                        {
+                            static const u8 kind[4] = {RW_FIGHT, RW_SPEED, RW_ARMOR, RW_MAGIC};
+                            s32 most = (s32)rewards_stat(ii, kind[i]);
+                            attval[i] = attval[i] < most ? attval[i] : most;
+                        }
+#else
                         attval[i] = attval[i] < 999 ? attval[i] : 999;
+#endif
                     }
                     max = 0;
                     best = 0;
@@ -669,6 +728,9 @@ void update_class_attr(s32 ii) {
                     s32 lx;
 
                     y = sel_attr_pos[1];
+#ifdef PLATFORM_PC
+                    y -= PC_COLOR_ROW - 2;
+#endif
                     right = sel_xpos[ii] + 0x51;
                     for (i = 0; i < 4; i++) {
                         char* name = GetStringText(0xA7, i, 0);
@@ -689,7 +751,14 @@ void update_class_attr(s32 ii) {
                     }
                     ly = sel_attr_lvl_y;
                     lx = -(sel_xpos[ii] + 0x40);
+#ifdef PLATFORM_PC
+                    if (atts != NULL) {   /* the stars of its prestige, above its head */
+                        prestige_draw(prestige_stars(ii, index), (f32)(sel_xpos[ii] + 0x40), 34.0f, 15.0f, 0.0f);
+                    }
+                    if (atts != NULL && (atts->exp > 0 || prestige_stars(ii, index) > 0)) {
+#else
                     if (atts != NULL && atts->exp > 0) {
+#endif
                         sprintf(buf, "Level %d", level);
                     } else {
                         sprintf(buf, "NEW");
@@ -703,6 +772,11 @@ void update_class_attr(s32 ii) {
             s32 ly = sel_attr_lvl_y;
             s32 lx = -(sel_xpos[ii] + 0x40);
 
+#ifdef PLATFORM_PC
+            if (!(p->character == 2 && p->hidden_code == player_sumner_desc)) {
+                prestige_draw(prestige_stars(ii, p->character), (f32)(sel_xpos[ii] + 0x40), 34.0f, 15.0f, 0.0f);
+            }
+#endif
             sprintf(buf, "Level %d", ExpToLevel(p->exp));
             DrawTextScaled(lx, ly, sel_attr_lvl_font, 0xFFFFFF, sel_attr_lvl_scale, buf);
             break;
@@ -732,6 +806,38 @@ s32 SelectLoadDone(void) {
 }
 
 
+#ifdef PLATFORM_PC
+/* online: this PC's first player chose a profile on the Online pages. It is loaded here as if picked from the Load list, a new
+   one comes in as after typing its name; only the class is left to choose. Back leads to New and Load as ever */
+int online_profile_pick(int num, char *name);   /* port/host/online.c */
+const char *pc_class_name(s32 c) { return c >= 0 && c < 16 ? pclass_msg[c] : ""; }   /* options.c */
+static void pc_profile_start(s32 num) {
+    Player *p = &players[num];
+    char name[8];
+    s32 file;
+    if (game_mode != MG_PLAYER_SELECT || (file = online_profile_pick(num, name)) == -1) {
+        return;
+    }
+    setup_sel_menu(num, 0);          /* the pages that follow need a menu of this player's, as New and Load leave it */
+    remove_optmenu(&sel_menus[num]);
+    p->motion_state_save = 0;
+    p->sel_card_chan = 0;            /* as the Load line sets them */
+    p->sel_card_slot = 0;
+    if (file >= 0) {
+        p->motion_state = 9;
+        p->sel_save_file = file;
+        p->sel_file_cursor = file;
+        p->sel_step = 0;
+    } else {
+        strcpy((char *)p->save.name, name);
+        p->motion_state = 3;
+        p->sel_step = 2;
+        p->world_text_active = 1;    /* the name is typed (DoGetName) */
+        p->name_timer = 0;
+    }
+}
+#endif
+
 /* needs auto_inline on: init_player_select and do_player_select inline check_active_players while the
  * out-of-line copy game_main calls is still emitted. Without it both call it; `inline` drops the copy
  * (link error). No pragma-free source found. */
@@ -742,17 +848,32 @@ s32 check_active_players(void) {
     s32 count;
 
     count = 0;
+#ifdef PLATFORM_PC
+    {
+        void pc_join_enter(void);
+        pc_join_enter();   /* who pressed Start while a menu or the shop was up (controls.c) */
+    }
+#endif
     new_menu_accept(-1, 1);
+#ifdef PLATFORM_PC
+    {
+        void pc_assign_starts(void);
+        pc_assign_starts();   /* everybody's Start, not only the first (controls.c) */
+    }
+#endif
     p = players;
     i = 0;
     do {
         if (p->state == 0 && (active_players & (1 << i))) {
             new_player(i);
+#ifdef PLATFORM_PC
+            pc_profile_start(i);
+#endif
             count++;
         }
         i++;
         p++;
-    } while (i < 4);
+    } while (i < MAX_PLAYERS);
     return count;
 }
 #pragma auto_inline reset
@@ -761,7 +882,7 @@ s32 other_players_next_level(s32 me) {
     Player *p = players;
     s32 i;
 
-    for (i = 0; i < 4; i++, p++) {
+    for (i = 0; i < MAX_PLAYERS; i++, p++) {
         if (i != me && (p->state == 1 || p->state == 4 || p->state == 5)) {
             return p->exit_dest;
         }
@@ -892,6 +1013,12 @@ void setup_sel_menu(s32 pidx, s32 mode) {
         if (sel_menus[pidx].choice < 0) {
             sel_menus[pidx].choice = 0;
         }
+#ifdef PLATFORM_PC
+        sel_menus[pidx].entries = pc_file_entries[pidx];
+        sel_menus[pidx].choice = pc_file_choice(pidx, pc_del[pidx].back ? pc_del[pidx].file : players[pidx].sel_file_cursor);
+        pc_del[pidx].back = 0;
+        pc_setup_file_entries(&players[pidx], mode == 13);
+#endif
         break;
     }
     start_optmenu_nostack(&sel_menus[pidx], pidx);
@@ -935,7 +1062,7 @@ s32 verify_vmu_file_ok(Player *pp, s32 f) {
     s32 a = pp->sel_card_chan;
     s32 b = pp->sel_card_slot;
 
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         p = &players[i];
         if (p != pp && p->state != 0 && p->sel_card_chan == a &&
             p->sel_card_slot == b && p->sel_file_cursor == f) {
@@ -945,6 +1072,267 @@ s32 verify_vmu_file_ok(Player *pp, s32 f) {
     return TRUE;
 }
 
+
+#ifdef PLATFORM_PC
+/* PC: any number of heroes (memcard.c pc_dir_*): the Load and Save lists show 6 a page, with a "Previous" row
+   (arg 2000) and a "More" row (arg 2001) to turn pages; each player's list keeps its own page */
+s32 pc_dir_count(void);
+SavedFileInfo *pc_dir_entry(s32 i);
+#define PC_FILES_PER_PAGE 6
+#define PC_SAVED_Y 0xE7       /* the date and time of the last save, two lines between the list and the Select hint (pc_draw_saved) */
+
+static s32 pc_setup_file_entries(Player *pp, s32 emptyok) {
+    s32 n, i, k, page;
+    s32 allempty = 1;
+    OPTMENU_ENTRY *e;
+    SavedFileInfo *d;
+
+    n = pc_dir_count();
+    page = pc_file_page[pp->index];
+    if (page * PC_FILES_PER_PAGE >= n) {
+        page = (n - 1) / PC_FILES_PER_PAGE;
+    }
+    if (page < 0) {
+        page = 0;
+    }
+    pc_file_page[pp->index] = page;
+    k = 0;
+    if (page > 0) {
+        e = &pc_file_entries[pp->index][k++];
+        e->desc = "Previous";
+        e->arg = 2000;
+        e->sel = 0;
+        e->dy = 4;
+    }
+    for (i = page * PC_FILES_PER_PAGE; i < n && i < (page + 1) * PC_FILES_PER_PAGE; i++) {
+        d = pc_dir_entry(i);
+        e = &pc_file_entries[pp->index][k++];
+        e->desc = d->name;
+        e->arg = i + 1000;
+        e->sel = 0;
+        e->dy = 4;
+        if (emptyok == 0 && d->level < 0) {
+            e->sel = -1;
+        }
+        if (verify_vmu_file_ok(pp, i) == 0) {
+            e->sel = -1;
+        }
+    }
+    if ((page + 1) * PC_FILES_PER_PAGE < n) {
+        e = &pc_file_entries[pp->index][k++];
+        e->desc = "More";
+        e->arg = 2001;
+        e->sel = 0;
+        e->dy = 4;
+    }
+    pc_file_entries[pp->index][k].desc = 0;
+    if (k > 7) {   /* both turn rows: closer together, so the list still ends above the date */
+        for (i = 0; i < k; i++) {
+            pc_file_entries[pp->index][i].dy = 1;
+        }
+    }
+    for (i = 0; i < n; i++) {
+        if (pc_dir_entry(i)->level >= 0) {
+            allempty = 0;
+        }
+    }
+    if (emptyok == 0 && allempty != 0) {
+        return 0;
+    }
+    return 1;
+}
+
+int pc_hero_file_of(int num);   /* player.c */
+s32 pc_dir_about(s32 i, s32 *cls, s32 *level);
+s32 pc_dir_delete(s32 i);
+void host_log(const char *fmt, ...);
+
+/* may this player delete hero file f? Not one that somebody here plays with, also not their own */
+static s32 pc_del_ok(Player *pp, s32 f) {
+    s32 i;
+    if (f < 0 || f >= pc_dir_count() || pc_dir_entry(f)->level < 0 || !verify_vmu_file_ok(pp, f)) {
+        return 0;
+    }
+    for (i = 0; i < MAX_PLAYERS; i++) {
+        if (players[i].state != 0 && pc_hero_file_of(i) == f) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* the hero the Load list's cursor is on, when it may be deleted, or -1 */
+static s32 pc_del_at(s32 pidx) {
+    OPTMENU *menu = &sel_menus[pidx];
+    s32 f;
+    if (menu->choice < 0 || menu->choice >= menu->nentries || menu->entries[menu->choice].sel < 0) {
+        return -1;
+    }
+    f = menu->entries[menu->choice].arg - 1000;
+    return f < 1000 && pc_del_ok(&players[pidx], f) ? f : -1;
+}
+
+static void pc_del_ask(s32 pidx, s32 f) {
+    s32 cls, level;
+    memset(&pc_del[pidx], 0, sizeof(pc_del[pidx]));
+    pc_del[pidx].file = f;
+    strncpy(pc_del[pidx].name, pc_dir_entry(f)->name, 8);
+    if (pc_dir_about(f, &cls, &level)) {
+        strcpy(pc_del[pidx].cls, pclass_msg[cls]);
+        sprintf(pc_del[pidx].level, "Level %d", (int)level);
+    }
+    host_log("saves: player %d asked to delete hero file %d: %s %s %s\n", (int)pidx, (int)f, pc_del[pidx].name, pc_del[pidx].cls, pc_del[pidx].level);
+}
+
+s32 pc_dir_rename(s32 i, const char *was, const char *name);
+s32 pc_name_is_code(const char *name);   /* player.c */
+
+/* the hero the Load list's cursor is on, when it may be renamed, or -1: as for deleting, but not a file that can't be read */
+static s32 pc_ren_at(s32 pidx) {
+    s32 f = pc_del_at(pidx);
+    return f >= 0 && strcmp(pc_dir_entry(f)->name, "Damaged") != 0 ? f : -1;
+}
+
+/* the name to change, as InitGetName sets it: a sixth letter waits under the cursor */
+static void pc_ren_type(s32 pidx, const char *name) {
+    s32 i, n = 0;
+    memset(pc_ren[pidx].name, 0, sizeof(pc_ren[pidx].name));
+    for (i = 0; i < 6 && ((name[i] >= 'A' && name[i] <= 'Z') || (name[i] >= '0' && name[i] <= '9') || name[i] == '_'); i++) {
+        pc_ren[pidx].name[n++] = name[i];
+    }
+    if (i < 6 && name[i] != 0) {   /* letters that can't be typed ("NoName") */
+        n = 0;
+        pc_ren[pidx].name[0] = 0;
+    }
+    pc_ren[pidx].tail = '@';
+    if (n == 6) {
+        n = 5;
+        pc_ren[pidx].tail = pc_ren[pidx].name[5];
+        pc_ren[pidx].name[5] = 0;
+    }
+    pc_ren[pidx].len = n;
+}
+
+static void pc_ren_ask(s32 pidx, s32 f) {
+    memset(&pc_ren[pidx], 0, sizeof(pc_ren[pidx]));
+    pc_ren[pidx].file = f;
+    strncpy(pc_ren[pidx].was, pc_dir_entry(f)->name, 8);
+    pc_ren_type(pidx, pc_ren[pidx].was);
+}
+
+/* a frame of typing with the game's own name entry, on a Player who may have a hero already: theirs is put back at once. 1: accepted,
+   with an empty name when all of it was erased (DoGetName would make one up) */
+static s32 pc_ren_frame(s32 pidx) {
+    Player *p = &players[pidx];
+    char name[8];
+    s32 len = p->world_name_len, tail = p->world_name_tail, active = p->world_text_active, done;
+    s32 empty = pc_ren[pidx].len == 0 && pc_ren[pidx].tail == '@';
+    s16 timer = p->name_timer;
+    memcpy(name, p->save.name, 8);
+    memcpy(p->save.name, pc_ren[pidx].name, 8);
+    p->world_name_len = pc_ren[pidx].len;
+    p->world_name_tail = pc_ren[pidx].tail;
+    p->world_text_active = 0;
+    DoGetName(pidx);
+    done = p->world_text_active != 0;
+    memcpy(pc_ren[pidx].name, p->save.name, 8);
+    pc_ren[pidx].len = p->world_name_len;
+    pc_ren[pidx].tail = p->world_name_tail;
+    memcpy(p->save.name, name, 8);
+    p->world_name_len = len;
+    p->world_name_tail = tail;
+    p->world_text_active = active;
+    p->name_timer = timer;
+    if (done && empty) {
+        pc_ren[pidx].name[0] = 0;
+    }
+    return done;
+}
+
+/* the name was accepted. 1: back to the list, 0: told says why not */
+static s32 pc_ren_done(Player *pp) {
+    s32 pidx = pp->index, f = pc_ren[pidx].file, i, n = pc_dir_count();
+    char *name = pc_ren[pidx].name;
+    for (i = 0; name[i] == '_'; i++) {
+    }
+    if (name[i] == 0 || strncmp(name, pc_ren[pidx].was, 8) == 0) {
+        return 1;   /* nothing typed, or the same name */
+    }
+    for (i = 0; i < n; i++) {
+        if (i != f && pc_dir_entry(i)->level >= 0 && strncmp(pc_dir_entry(i)->name, name, 8) == 0) {
+            pc_ren[pidx].told = REN_TAKEN;
+            return 0;
+        }
+    }
+    if (pc_name_is_code(name)) {
+        pc_ren[pidx].told = REN_CODE;
+        return 0;
+    }
+    pc_ren[pidx].told = REN_FAILED;
+    return pc_del_ok(pp, f) && pc_dir_rename(f, pc_ren[pidx].was, name);
+}
+
+/* under the Load and Save lists: when the hero the cursor is on was last saved. A file is one hero with all their classes, so
+   the time is the whole hero's */
+int pc_hero_saved_text(int num, char *date, char *clock, int size);   /* port/sdk/card.c */
+int host_frame_number(void);
+static void pc_draw_saved(s32 pidx, s32 font, f32 scale, s32 line) {
+    static struct { s32 file, frame, known; char date[16], clock[16]; } saved[MAX_PLAYERS];   /* file + 1; looked up again now and then */
+    OPTMENU *menu = &sel_menus[pidx];
+    s32 f, x = -(sel_xpos[pidx] + 0x40), now = host_frame_number();
+    if (menu->choice < 0 || menu->choice >= menu->nentries || menu->entries[menu->choice].sel < 0) {
+        return;
+    }
+    f = menu->entries[menu->choice].arg - 1000;
+    if (f < 0 || f >= 1000 || pc_dir_entry(f)->level < 0) {   /* "More", "Previous", "Empty" */
+        return;
+    }
+    if (saved[pidx].file != f + 1 || now - saved[pidx].frame >= 30) {
+        saved[pidx].file = f + 1;
+        saved[pidx].frame = now;
+        saved[pidx].known = pc_hero_saved_text(f, saved[pidx].date, saved[pidx].clock, sizeof(saved[pidx].date));
+    }
+    if (saved[pidx].known == 0) {
+        return;
+    }
+    if (menu->nentries <= 6) {   /* a longer list needs the place */
+        DrawTextScaled(x, PC_SAVED_Y - line, font, 0xFFFFFF, scale, "Last Saved");
+    }
+    DrawTextScaled(x, PC_SAVED_Y, font, 0xFFFF80, scale, saved[pidx].date);
+    DrawTextScaled(x, PC_SAVED_Y + line, font, 0xFFFF80, scale, saved[pidx].clock);
+}
+
+/* the list's choice for file f (its page shown), for when the menu opens */
+static s32 pc_file_choice(s32 pidx, s32 f) {
+    if (f < 0) {
+        f = 0;
+    }
+    pc_file_page[pidx] = f / PC_FILES_PER_PAGE;
+    return f % PC_FILES_PER_PAGE + (pc_file_page[pidx] > 0);
+}
+
+/* a "Previous"/"More" row chosen: turn the page, keep the menu up, cursor on the row that turns back */
+static s32 pc_file_turn(OPTMENU *menu, Player *pl, s32 choice, s32 emptyok) {
+    s32 i;
+    if (choice != 2000 && choice != 2001) {
+        return 0;
+    }
+    pc_file_page[pl->index] += choice == 2001 ? 1 : -1;
+    pc_setup_file_entries(pl, emptyok);
+    menu->nentries = 0;
+    for (i = 0; menu->entries[i].desc != 0; i++) {
+    }
+    menu->nentries = i;
+    menu->choice = 0;
+    for (i = 0; i < menu->nentries; i++) {
+        if (menu->entries[i].arg == (choice == 2001 ? 2000 : 2001)) {
+            menu->choice = i;
+        }
+    }
+    AudioCursorV();
+    return 1;
+}
+#endif
 
 s32 setup_file_entries(Player *pp, s32 emptyok) {
     s32 n;
@@ -962,6 +1350,9 @@ s32 setup_file_entries(Player *pp, s32 emptyok) {
         return -1;
     }
     if (gCardState[a][b] == 3 && gCardPresent[a][b] == 1) {
+#ifdef PLATFORM_PC
+        return pc_setup_file_entries(pp, emptyok);
+#endif
         n = get_vmu_directory(a, b);
         if (n < 0) {
             return 0;
@@ -998,6 +1389,34 @@ s32 setup_file_entries(Player *pp, s32 emptyok) {
 
 
 #define TEXT(x, y, s) DrawTextScaled((x), (y), font, 0xFFFFFF, scale, (s))
+
+#ifdef PLATFORM_PC
+/* the "Select" and "Back" hints do_sel_menu drew in each player's column: clicking them does what they say */
+int host_frame_number(void);
+static struct { s32 frame, select, back, del, ren, step; } pc_sel_hint[MAX_PLAYERS];
+#define PC_LIST_HINT_DY 14   /* the Load list has four hints, smaller and closer together: Select, Rename, Delete, Back */
+
+/* options.c pc_optmenu_mouse: what a click there does for this menu: 1 select, 2 delete, 3 rename, -1 back, 0 nothing */
+s32 pc_sel_hint_hit(OPTMENU *menu, s32 mx, s32 my) {
+    s32 i, h = 16.0f * sel_msg_scale, back_y = sel_msg_dy + 0x106, mid = (0xFC + h + back_y) / 2;
+    for (i = 0; i < MAX_PLAYERS; i++) {
+        if (menu == &sel_menus[i]) {
+            break;
+        }
+    }
+    if (i == MAX_PLAYERS || host_frame_number() - pc_sel_hint[i].frame > 2 || mx < sel_xpos[i] || mx >= sel_xpos[i] + 128) {
+        return 0;
+    }
+    if (pc_sel_hint[i].step) {
+        s32 row = my < 0xFC - 2 ? -1 : (my - (0xFC - 2)) / PC_LIST_HINT_DY;
+        return row == 0 ? 1 : row == 1 ? (pc_sel_hint[i].ren ? 3 : 0) : row == 2 ? (pc_sel_hint[i].del ? 2 : 0) : row == 3 ? -1 : 0;
+    }
+    if (pc_sel_hint[i].back && my >= mid && my <= back_y + h + 4) {
+        return -1;
+    }
+    return pc_sel_hint[i].select && my >= 0xFC - 4 && my < mid;
+}
+#endif
 
 void do_sel_menu(s32 pidx, s32 mode) {
     s32 y_6;
@@ -1055,6 +1474,12 @@ void do_sel_menu(s32 pidx, s32 mode) {
         break;
     case 2: {
         DrawTextScaled(-(x + 0x40), 0x40, 6, 0xFFFFFF, 0.8f, "Enter");
+#ifdef PLATFORM_PC
+        if (pp->motion_state == PC_SEL_RENAME) {
+            DrawTextScaled(-(x + 0x40), 0x5A, 6, 0xFFFFFF, 0.8f, "New");
+            DrawTextScaled(-(x + 0x40), 0x98, font, 0xFFFF80, scale, pc_ren[pidx].was);
+        } else
+#endif
         DrawTextScaled(-(x + 0x40), 0x5A, 6, 0xFFFFFF, 0.8f, "Your");
         DrawTextScaled(-(x + 0x40), 0x74, 6, 0xFFFFFF, 0.8f, "Name");
         line = 0x14;
@@ -1083,7 +1508,17 @@ void do_sel_menu(s32 pidx, s32 mode) {
         line = 0x14;
         MBNewTempBlit(button_l_tex, x2_3 - w, y_3, w, h);
         MBNewTempBlit(button_r_tex, x2_3, y_3, w, h);
+#ifdef PLATFORM_PC
+        /* the disc never says that up and down change the colour, the only way to the four new ones (pc_sel_class_mouse) */
+        TEXT(x2_3 + w + labelGap, y_3 + 4, "Hero");
+        if (pp->respawn_char != 16) {
+            MBNewTempBlit(button_u_tex, x2_3 - w, y_3 - PC_COLOR_ROW, w, h);
+            MBNewTempBlit(button_d_tex, x2_3, y_3 - PC_COLOR_ROW, w, h);
+            TEXT(x2_3 + w + labelGap, y_3 - PC_COLOR_ROW + 4, "Color");
+        }
+#else
         TEXT(x2_3 + w + labelGap, y_3 + 4, "Change");
+#endif
         if (useable_class(pp, pp->respawn_char)) {
             showSelect = 1;
         } else {
@@ -1103,6 +1538,10 @@ void do_sel_menu(s32 pidx, s32 mode) {
             TEXT(-(x + 0x40), y_5 += line, "Anyway?");
             break;
         }
+#ifdef PLATFORM_PC
+        showSelect = 0;   /* the frame of the "Yes": the list comes next, without the Memory Card's notice */
+        break;
+#endif
     case 10: {
         y_10 = sel_vmumsg_dy + sel_menus[pidx].y - line * 3;
 
@@ -1123,6 +1562,12 @@ void do_sel_menu(s32 pidx, s32 mode) {
     case 7: {
         y_7 = sel_msg_y;
 
+#ifdef PLATFORM_PC
+        TEXT(-(x + 0x40), y_7, "No Saved");
+        TEXT(-(x + 0x40), y_7 += line, "Heroes.");
+        showSelect = 0;
+        break;
+#endif
         TEXT(-(x + 0x40), y_7, "No Gauntlet");
         TEXT(-(x + 0x40), y_7 += line, "save data on");
         TEXT(-(x + 0x40), y_7 += line, "Memory");
@@ -1137,6 +1582,37 @@ void do_sel_menu(s32 pidx, s32 mode) {
         showback = 1;
         break;
     }
+#ifdef PLATFORM_PC
+    case PC_SEL_DELETE: {
+        s32 y = sel_msg_y;
+
+        if (pp->sel_step < 0) {
+            TEXT(-(x + 0x40), y, "Delete");
+            TEXT(-(x + 0x40), y + line, "Failed!");
+            showSelect = 0;
+            break;
+        }
+        TEXT(-(x + 0x40), y - line * 2, "Delete");
+        TEXT(-(x + 0x40), y - line, "This Hero?");
+        DrawTextScaled(-(x + 0x40), y + 4, font, 0xFFFF80, scale, pc_del[pidx].name);
+        TEXT(-(x + 0x40), y + 4 + line, pc_del[pidx].cls);
+        TEXT(-(x + 0x40), y + 4 + line * 2, pc_del[pidx].level);
+        showback = 1;
+        break;
+    }
+    case PC_SEL_RENAME: {   /* why not (while the name is typed: case 2) */
+        static char *const why[3][3] = {{"Rename", "Failed!", ""}, {"You Already", "Have a Hero", "of This Name"}, {"This Name Is", "a Secret", "Code"}};
+        s32 k;
+
+        for (k = 0; k < 3; k++) {
+            if (why[pc_ren[pidx].told][k][0] != 0) {
+                TEXT(-(x + 0x40), sel_msg_y + line * k, why[pc_ren[pidx].told][k]);
+            }
+        }
+        showSelect = 0;
+        break;
+    }
+#endif
     case 13: {
         y_13 = sel_vmumsg_dy + sel_menus[pidx].y - line * 3;
 
@@ -1273,6 +1749,11 @@ void do_sel_menu(s32 pidx, s32 mode) {
         case 2:
         case 3:
             y_14 = sel_msg_y;
+#ifdef PLATFORM_PC
+            TEXT(-(x + 0x40), y_14, isSave_14 ? "Saving..." : "Loading...");
+            showSelect = 0;
+            break;
+#endif
             TEXT(-(x + 0x40), y_14, isSave_14 ? "Writing to" : "Loading from");
             TEXT(-(x + 0x40), y_14 += line, "Memory");
             TEXT(-(x + 0x40), y_14 += line, "Card...");
@@ -1314,6 +1795,34 @@ void do_sel_menu(s32 pidx, s32 mode) {
     }
     }
 
+#ifdef PLATFORM_PC
+    pc_sel_hint[pidx].frame = host_frame_number();
+    pc_sel_hint[pidx].select = showSelect;
+    pc_sel_hint[pidx].back = showback;
+    pc_sel_hint[pidx].del = mode == 8 && pc_del_at(pidx) >= 0;
+    pc_sel_hint[pidx].ren = mode == 8 && pc_ren_at(pidx) >= 0;
+    pc_sel_hint[pidx].step = mode == 8;
+    if (mode == 8 || mode == 13) {
+        pc_draw_saved(pidx, font, scale, line);
+    }
+    if (mode == 8) {
+        s32 px = *pos + 0x16, tx = *pos + 0x14 + w + labelGap, s = PC_LIST_HINT_DY;
+
+        MBNewTempBlit(button_x_tex, px, 0xFC, s, s);
+        TEXT(tx, 0xFE, "Select");
+        if (pc_sel_hint[pidx].ren) {
+            MBNewTempBlit(button_sq_tex, px, 0xFC + PC_LIST_HINT_DY, s, s);
+            TEXT(tx, 0xFE + PC_LIST_HINT_DY, "Rename");
+        }
+        if (pc_sel_hint[pidx].del) {
+            MBNewTempBlit(button_o_tex, px, 0xFC + PC_LIST_HINT_DY * 2, s, s);
+            TEXT(tx, 0xFE + PC_LIST_HINT_DY * 2, "Delete");
+        }
+        MBNewTempBlit(button_tri_tex, px, 0xFC + PC_LIST_HINT_DY * 3, s, s);
+        TEXT(tx, 0xFE + PC_LIST_HINT_DY * 3, "Back");
+        return;
+    }
+#endif
     if (showSelect) {
         s32 px = *pos + 0x14;
 
@@ -1343,7 +1852,7 @@ static inline s32 other_players_next_levelCopy(s32 idx) {
     s32 state;
     s32 i;
 
-    for (i = 0; i < 4; i++, q++) {
+    for (i = 0; i < MAX_PLAYERS; i++, q++) {
         if (i != idx) {
             state = q->state;
             if (state == 1 || state == 4 || state == 5) {
@@ -1413,6 +1922,194 @@ s32 LimitSeltype(Player *pp, s32 seltype, s32 dsel) {
 /* Top-level select state machine, called each frame by game_main (gamemain.c) in MG_PLAYER_SELECT.
  * Returns 1 once, for more than 8 frames in a row, no player is selecting (state 2), no select
  * blit is animating and psel_load_audio has run out. */
+#ifdef PLATFORM_PC
+#include "../../../port/host/menu_pc.h"
+/* Sumner is always yellow (setupSumnerMaxStats sets class_id 0), the player's own color waits in save_backup and comes
+   back with the next hero. So the pick screen has to start from that one, and what is picked there has to go back into it,
+   else it shows yellow and gives another color. */
+static s32 pc_is_sumner(const Player* p) { return p->character == 2 && p->hidden_code == player_sumner_desc; }
+static void pc_sumner_pick(Player* p) {   /* the pick screen opens */
+    s32 c = p->save_backup.last_color;
+    if (pc_is_sumner(p)) p->class_id = c >= 0 && c < NUM_COLORS ? c : 0;
+}
+static void pc_sumner_picked(Player* p) {   /* before change_player */
+    if (pc_is_sumner(p)) p->save_backup.last_color = p->class_id;
+}
+/* Hero pick on PC, over this player's quarter of the screen: the wheel changes the colour (as up/down),
+   clicking the up/down arrows row changes the colour (left of the arrows' middle = up), clicking the left/right
+   arrows row under it changes the hero (left = previous), clicking the
+   portrait or "Select" picks it, right click goes back. Returns a do_optmenu code (7/8 colour, 3/4 hero,
+   -1 back), 5 to pick, or 0. */
+int pc_pad_keyboard_player(void);   /* pad.c */
+static s32 pc_sel_class_mouse(s32 pnum, s32 choice) {
+    const PcMouse* m = pc_mouse();
+    s32 x = sel_xpos[pnum], w = (s32)(16.0f * sel_msg_scale), ay = sel_namemsg_y + 0x34;
+    s32 mid = x + w + 0xA;
+    s32 pick = (m->y >= 0x1C && m->y < 0x8E) || (m->y >= 0xFC - 6 && m->y < 0xFC + w + 6);   /* the portrait, "Select" */
+    pc_mouse_clickable();
+    if (pnum == pc_pad_keyboard_player()) {
+        pc_menu_click_accepts(pc_mouse_hand());
+    }
+    if (choice != 0 || !m->inside || m->x < x || m->x >= x + 128) {
+        return 0;
+    }
+    if (m->wheel != 0) {
+        return m->wheel > 0 ? 7 : 8;
+    }
+    if (m->rclick) {
+        return -1;
+    }
+    if (!m->lclick) {
+        return 0;
+    }
+    if (m->y >= ay - PC_COLOR_ROW - 2 && m->y < ay - 1 && players[pnum].respawn_char != 16) {
+        return m->x < mid ? 7 : 8;
+    }
+    if (m->y >= ay - 1 && m->y < 0xFC) { /* "Select" starts at 0xFC */
+        return m->x < mid ? 3 : 4;
+    }
+    if (pick) {
+        return 5;
+    }
+    return 0;
+}
+#endif
+
+#ifdef PLATFORM_PC
+/* online, the host is gone (gamemain.c): out of here as when the last player backs out */
+void pc_select_leave(void) {
+    s32 i;
+    for (i = 0; i < MAX_PLAYERS; i++) {
+        if (sel_menus[i].active != 0) {
+            remove_optmenu(&sel_menus[i]);
+        }
+        players[i].node = NULL;   /* the level they stood in is not in memory any more */
+        players[i].atree.root = NULL;
+        inactivate_player(i);
+    }
+    active_players = 0;
+    psel_done = 0;
+    psel_abort_req = 1;
+}
+#endif
+
+#ifdef PLATFORM_PC
+/* the list of saved heroes: Rename and Delete; 1: choice was one of them */
+static s32 pc_sel_file_action(Player *pl, s32 pnum, OPTMENU *menu, s32 choice)
+{
+    if (choice == PC_FILE_RENAME) {
+        s32 f = pc_ren_at(pnum);
+        if (f < 0) {
+            AudioBuzzer();
+            return 1;
+        }
+        AudioCursorSelect();
+        pc_ren_ask(pnum, f);
+        remove_optmenu(menu);
+        setup_sel_menu(pnum, 0);   /* the name page needs a menu of this player's, as New leaves it */
+        remove_optmenu(menu);
+        pl->motion_state = PC_SEL_RENAME;
+        pl->sel_step = 0;
+        return 1;
+    }
+    if (choice == 2) {   /* X, or a click on "Delete" */
+        s32 f = pc_del_at(pnum);
+        if (f < 0) {
+            AudioBuzzer();
+            return 1;
+        }
+        AudioCursorSelect();
+        pc_del_ask(pnum, f);
+        remove_optmenu(menu);
+        pl->motion_state = PC_SEL_DELETE;
+        pl->sel_step = 0;
+        return 1;
+    }
+    return 0;
+}
+
+/* the page that asks before a hero is deleted */
+static void pc_sel_delete_page(Player *pl, s32 pnum)
+{
+    OPTMENU *menu;
+    s32 choice;
+
+    if (pl->sel_step < 0) {
+        pl->sel_step -= vb_elapsed;
+        if (pl->sel_step <= -0x78) {
+            pl->motion_state = 8;
+            pl->sel_step = 1;
+        }
+    } else {
+        menu = &sel_menus[pnum];
+        if (menu->active == 0) {
+            setup_sel_menu(pnum, 15);
+        }
+        show_optmenu(menu);
+        choice = do_optmenu(menu, 1);
+        if (choice == -1 || choice == 1007) {
+            remove_optmenu(menu);
+            pc_del[pnum].back = 1;
+            pl->motion_state = 8;
+            pl->sel_step = 1;
+        } else if (choice == 1006) {
+            remove_optmenu(menu);
+            pc_del[pnum].back = 1;
+            if (pc_del_ok(pl, pc_del[pnum].file) && pc_dir_delete(pc_del[pnum].file)) {
+                if (pc_setup_file_entries(pl, 0)) {
+                    pl->motion_state = 8;
+                } else {
+                    pl->motion_state = pl->motion_state_save;
+                    pc_del[pnum].back = 0;
+                }
+                pl->sel_step = 1;
+            } else {
+                AudioBuzzer();
+                pl->sel_step = -1;
+            }
+        }
+    }
+    do_sel_menu(pnum, PC_SEL_DELETE);
+}
+
+/* the page for a saved hero's new name */
+static void pc_sel_rename_page(Player *pl, s32 pnum)
+{
+    s32 choice;
+    s32 back = 0;
+    if (pl->sel_step < 0) {
+        do_sel_menu(pnum, PC_SEL_RENAME);
+        pl->sel_step -= vb_elapsed;
+        if (pl->sel_step <= -0x78) {
+            pl->sel_step = 0;
+            back = pc_ren[pnum].told == REN_FAILED;
+        }
+    } else {
+        s32 done = pc_ren_frame(pnum);
+        choice = do_optmenu(&sel_menus[pnum], 0);
+        do_sel_menu(pnum, 2);
+        if (done == 0) {
+            back = choice == -1;
+        } else if (pc_ren_done(pl)) {
+            AudioCursorSelect();
+            back = 1;
+        } else {
+            char typed[8];
+            memcpy(typed, pc_ren[pnum].name, 8);
+            pc_ren_type(pnum, typed);   /* to be changed further */
+            AudioBuzzer();
+            pl->sel_step = -1;
+        }
+    }
+    if (back) {
+        pc_del[pnum].file = pc_ren[pnum].file;   /* where the list opens */
+        pc_del[pnum].back = 1;
+        pl->motion_state = 8;
+        pl->sel_step = 1;
+    }
+}
+#endif
+
 s32 do_player_select(void)
 {
     s32 done = 1;
@@ -1429,12 +2126,18 @@ s32 do_player_select(void)
     s32 choice;
     s32 ch;
     u8 unused[36];
+#ifdef PLATFORM_PC
+    PC_COLS(PC_COLS_SCREEN);
+#endif
 
     if (psel_load_audio > 0) {
         psel_load_audio--;
         if (psel_load_audio == 0) {
             AudioSelect(1);
         } else {
+#ifdef PLATFORM_PC
+    PC_COLS(0);
+#endif
             DrawGlowText(1.0f, 0x154, 0x104, "Loading...");
         }
     }
@@ -1443,7 +2146,7 @@ s32 do_player_select(void)
     setup_vmu_entries();
 
     pl = (Player *)((u8*)players);
-    for (i = 4; i != 0; i--, pl++) {
+    for (i = MAX_PLAYERS; i != 0; i--, pl++) {
         switch (pl->state) {
         case 2:
             anySelecting = 1;
@@ -1458,7 +2161,7 @@ s32 do_player_select(void)
         psel_abort_req = 1;
     }
     if (anySelecting) {
-        for (i = 0; i < 4; i++) {
+        for (i = 0; i < MAX_PLAYERS; i++) {
             if (serve_blits(i) != 0) {
                 fxactive |= 1 << i;
             }
@@ -1478,11 +2181,11 @@ s32 do_player_select(void)
 
 #define padoff (pnum * 60)
 #define xoff (pnum * 4)
-#define poff (pnum * 13148)
+#define poff (pnum * (s32)sizeof(Player))
 #define boff (pnum * 132)
 #define moff (pnum * 232)
     pl = (Player *)((u8*)players);
-    for (pnum = 0; pnum < 4; pnum++, pl++) {
+    for (pnum = 0; pnum < MAX_PLAYERS; pnum++, pl++) {
         s32 costume = pl->class_id;
         s32 st;
         OPTMENU *menu;
@@ -1498,6 +2201,9 @@ s32 do_player_select(void)
         st = pl->state;
         switch (st) {
         case 2:
+#ifdef PLATFORM_PC
+        pc_sel_next:
+#endif
             switch (*(u32 *)&pl->motion_state) {
             case 0: /* top select menu */
                 pl->motion_state_save = pl->motion_state;
@@ -1578,7 +2284,7 @@ s32 do_player_select(void)
                                 }
                             }
                             k++;
-                            off += 36;
+                            off += sizeof(OPTMENU_ENTRY);
                         }
                         if (found >= 0) {
                             menu->choice = found;
@@ -1602,7 +2308,7 @@ s32 do_player_select(void)
                                     en->sel = -1;
                                 }
                             }
-                            off2 += 36;
+                            off2 += sizeof(OPTMENU_ENTRY);
                         }
                         off3 = 0;
                         for (;;) {
@@ -1615,7 +2321,7 @@ s32 do_player_select(void)
                                     en2->sel = -1;
                                 }
                             }
-                            off3 += 36;
+                            off3 += sizeof(OPTMENU_ENTRY);
                         }
                         off4 = 0;
                         for (;;) {
@@ -1628,7 +2334,7 @@ s32 do_player_select(void)
                                     en3->sel = -1;
                                 }
                             }
-                            off4 += 36;
+                            off4 += sizeof(OPTMENU_ENTRY);
                         }
                     }
                 }
@@ -1675,6 +2381,9 @@ s32 do_player_select(void)
                         pl->respawn_char =
                             LimitSeltype(pl, pl->character, 0);
                         pl->motion_state = 4;
+#ifdef PLATFORM_PC
+                        pc_sumner_pick(pl);
+#endif
                     }
                     break;
                 case 1004: /* Quit: Yes/No confirm (2) */
@@ -1725,6 +2434,24 @@ s32 do_player_select(void)
                 }
                 break;
             case 5: /* load: "Current Character Not Saved" Yes/No (sel_step 0), then pick a memory card */
+#ifdef PLATFORM_PC
+                if (pl->sel_step != 0) {   /* PC: no Memory Card to ask about, the list comes at once */
+                    if (vmu_exists() <= 0) {
+                        pl->motion_state = pl->motion_state_save;
+                        break;
+                    }
+                    set_directory_refresh_flags(-1);
+                    pl->sel_card_chan = 0;
+                    pl->sel_card_slot = 0;
+                    if (setup_file_entries(pl, 1) > 0 && setup_file_entries(pl, 0) > 0) {
+                        pl->motion_state = 8;
+                    } else {
+                        pl->motion_state = 7;
+                        pl->sel_step = 1;
+                    }
+                    goto pc_sel_next;
+                }
+#endif
                 switch (pl->sel_step) {
                 case 0:
                     menu = &sel_menus[pnum];
@@ -1746,6 +2473,7 @@ s32 do_player_select(void)
                     do_sel_menu(pnum, 5);
                     break;
                 }
+#ifndef PLATFORM_PC
                 if (pl->sel_step != 0) {
                     menu = &sel_menus[pnum];
                     if (menu->active == 0) {
@@ -1776,7 +2504,7 @@ s32 do_player_select(void)
                             Player* q;
                             s32 qoff = 0;
                             s32 n;
-                            for (n = 4; n != 0; n--, qoff += sizeof(Player)) {
+                            for (n = MAX_PLAYERS; n != 0; n--, qoff += sizeof(Player)) {
                                 q = (Player*)((u8*)players + qoff);
                                 if (q->state == 2 && pl != q &&
                                     q->sel_card_chan == pl->sel_card_chan &&
@@ -1808,6 +2536,7 @@ s32 do_player_select(void)
                         break;
                     }
                 }
+#endif
                 break;
             case 7: /* "No Gauntlet save data" notice, 0x78 ticks */
                 do_sel_menu(pnum, 7);
@@ -1830,13 +2559,30 @@ s32 do_player_select(void)
                     choice = -1;
                 }
                 setup_file_entries(pl, 0);
+#ifdef PLATFORM_PC
+                if (choice == 0 && (PlayerControl[pnum].edges & 0x04000000)) {   /* Y */
+                    choice = PC_FILE_RENAME;
+                }
+#endif
                 do_sel_menu(pnum, 8);
                 switch (choice) {
                 case -1:
                     remove_optmenu(menu);
+#ifdef PLATFORM_PC
+                    pl->motion_state = pl->motion_state_save;   /* there is no card page to go back to */
+#else
                     pl->motion_state = 5;
+#endif
                     break;
                 default:
+#ifdef PLATFORM_PC
+                    if (pc_file_turn(menu, pl, choice, 0)) {
+                        break;
+                    }
+                    if (pc_sel_file_action(pl, pnum, menu, choice)) {
+                        break;
+                    }
+#endif
                     if (choice >= 1000 &&
                         verify_vmu_file_ok(pl, choice - 1000) != 0) {
                         remove_optmenu(menu);
@@ -1848,6 +2594,14 @@ s32 do_player_select(void)
                     break;
                 }
                 break;
+#ifdef PLATFORM_PC
+            case PC_SEL_DELETE: /* delete that hero? No is the first choice; then the list again, or New/Load when it is empty */
+                pc_sel_delete_page(pl, pnum);
+                break;
+            case PC_SEL_RENAME: /* that hero's new name; then the list again, on them */
+                pc_sel_rename_page(pl, pnum);
+                break;
+#endif
             case 9: { /* load-file progress */
                 s32 t = pl->sel_step;
                 switch (t) {
@@ -1905,6 +2659,17 @@ s32 do_player_select(void)
                 break;
             }
             case 10: /* pick a memory card (save) */
+#ifdef PLATFORM_PC
+                if (vmu_exists() <= 0) {
+                    pl->motion_state = pl->motion_state_save;
+                    break;
+                }
+                set_directory_refresh_flags(-1);
+                pl->sel_card_chan = 0;
+                pl->sel_card_slot = 0;
+                pl->motion_state = 13;
+                goto pc_sel_next;
+#endif
                 menu = &sel_menus[pnum];
                 if (menu->active == 0) {
                     setup_sel_menu(pnum, 10);
@@ -1937,7 +2702,7 @@ s32 do_player_select(void)
                         Player* q;
                         s32 qoff = 0;
                         s32 n;
-                        for (n = 4; n != 0; n--, qoff += sizeof(Player)) {
+                        for (n = MAX_PLAYERS; n != 0; n--, qoff += sizeof(Player)) {
                             q = (Player*)((u8*)players + qoff);
                             if (q->state == 2 && pl != q &&
                                 q->sel_card_chan == pl->sel_card_chan &&
@@ -1964,7 +2729,7 @@ s32 do_player_select(void)
                         Player* q;
                         s32 qoff = 0;
                         s32 n;
-                        for (n = 4; n != 0; n--, qoff += sizeof(Player)) {
+                        for (n = MAX_PLAYERS; n != 0; n--, qoff += sizeof(Player)) {
                             q = (Player*)((u8*)players + qoff);
                             if (q->state == 2 && pl != q &&
                                 q->sel_card_chan == pl->sel_card_chan &&
@@ -2016,7 +2781,7 @@ s32 do_player_select(void)
                         Player* q;
                         s32 qoff = 0;
                         s32 n;
-                        for (n = 4; n != 0; n--, qoff += sizeof(Player)) {
+                        for (n = MAX_PLAYERS; n != 0; n--, qoff += sizeof(Player)) {
                             q = (Player*)((u8*)players + qoff);
                             if (q->state == 2 && pl != q &&
                                 q->sel_card_chan == pl->sel_card_chan &&
@@ -2138,9 +2903,18 @@ s32 do_player_select(void)
                 switch (choice) {
                 case -1:
                     remove_optmenu(menu);
+#ifdef PLATFORM_PC
+                    pl->motion_state = pl->motion_state_save;
+#else
                     pl->motion_state = 10;
+#endif
                     break;
                 default:
+#ifdef PLATFORM_PC
+                    if (pc_file_turn(menu, pl, choice, 1)) {
+                        break;
+                    }
+#endif
                     if (choice >= 1000 && psel_save_delay == 0) {
                         remove_optmenu(menu);
                         pl->motion_state = 14;
@@ -2156,7 +2930,11 @@ s32 do_player_select(void)
                 s32 t = pl->sel_step;
                 switch (t) {
                 case 0:
+#ifdef PLATFORM_PC
+                    if (pc_dir_entry(pl->sel_save_file)->level < 0) {
+#else
                     if (((AllDirInfo (*)[1])gCardDirSlots)[pl->sel_card_chan][pl->sel_card_slot].entries[pl->sel_save_file].level < 0) {
+#endif
                         pl->sel_step = 1;
                     } else {
                         menu = &sel_menus[pnum];
@@ -2281,23 +3059,40 @@ s32 do_player_select(void)
                 s32 dsel = 0;
                 s32 known;
                 char* texname;
+#ifdef PLATFORM_PC
+                s32 pc_pick;
+#endif
 
                 menu = &sel_menus[pnum];
                 choice = do_optmenu(menu, 0);
                 do_sel_menu(pnum, 3);
+#ifdef PLATFORM_PC
+                pc_pick = pc_sel_class_mouse(pnum, choice);
+                if (pc_pick != 5 && pc_pick != 0) {
+                    choice = pc_pick;
+                }
+#endif
                 switch (choice) {
                 case 7:
+#ifdef PLATFORM_PC
+                    costume = pc_color_step(costume, 1);
+#else
                     costume++;
-                    if (costume >= 4) {
+                    if (costume >= NUM_COLORS) {
                         costume = 0;
                     }
+#endif
                     moved = 1;
                     break;
                 case 8:
+#ifdef PLATFORM_PC
+                    costume = pc_color_step(costume, -1);
+#else
                     costume--;
                     if (costume < 0) {
-                        costume = 3;
+                        costume = NUM_COLORS - 1;
                     }
+#endif
                     moved = 1;
                     break;
                 case 3:
@@ -2313,6 +3108,11 @@ s32 do_player_select(void)
                     if (pl->motion_state == 0) {
                         new_player(pnum);
                     }
+#ifdef PLATFORM_PC
+                    if (pc_is_sumner(pl)) {
+                        pl->class_id = costume = 0;   /* still Sumner */
+                    }
+#endif
                     MBBlitSetHide(sel_bg[pnum][3].handle, 1);
                     break;
                 }
@@ -2348,7 +3148,11 @@ s32 do_player_select(void)
                     pl->respawn_char = seltype;
                     pl->class_id = costume;
                 }
+#ifdef PLATFORM_PC
+                if (new_menu_accept(pnum, 0) != 0 || pc_pick == 5) {
+#else
                 if (new_menu_accept(pnum, 0) != 0) {
+#endif
                     if (pl->respawn_char < 8) {
                         known = 1;
                     } else if (pl->save.class_unlock &
@@ -2361,6 +3165,9 @@ s32 do_player_select(void)
                         AudioCursorSelect();
                         if (pl->intower != 0) {
                             s32 wflag = 1;
+#ifdef PLATFORM_PC
+                            pc_sumner_picked(pl);
+#endif
                             change_player(pnum, pl->respawn_char);
                             pl->intower = 1;
                             pl->motion_state = 1;
@@ -2383,7 +3190,7 @@ s32 do_player_select(void)
                                         }
                                     }
                                     k++;
-                                    off += 36;
+                                    off += sizeof(OPTMENU_ENTRY);
                                 }
                                 if (found >= 0) {
                                     menu->choice = found;
@@ -2393,7 +3200,7 @@ s32 do_player_select(void)
                                       player_desc_uc[pl->respawn_char & 7]);
                             MBBlitSetSize(sel_bg[pnum][2].handle, -1, 320);
                             if (pl->respawn_char == 16 ||
-                                (u32)pl->hidden_code != 0) {
+                                (uptr)pl->hidden_code != 0) {
                                 wflag = 0;
                             }
                             if (pl->exp == 0) {
@@ -2404,18 +3211,21 @@ s32 do_player_select(void)
                         } else {
                             s32 picked = pl->respawn_char;
                             Player *p2 = (Player *)((u8*)players + poff);
-                            s32 saved;
+                            sptr saved;
                             s32 wflag;
                             (p2)->state = 3;
                             (p2)->exit_dest = other_players_next_level(pnum);
-                            saved = (s32)p2->hidden_code;
+                            saved = (sptr)p2->hidden_code;
+#ifdef PLATFORM_PC
+                            pc_sumner_picked(p2);
+#endif
                             change_player(pnum, picked);
                             p2->hidden_code = (char *)saved;
                             setup_tex(pnum, 2, 0, 0, "S12_WEAP_%s",
                                       player_desc_uc[picked & 7]);
                             MBBlitSetSize(sel_bg[pnum][2].handle,
                                           -1, 320);
-                            if ((u32)p2->hidden_code != 0) {
+                            if ((uptr)p2->hidden_code != 0) {
                                 wflag = 0;
                             } else {
                                 wflag = 1;
@@ -2480,10 +3290,16 @@ s32 do_player_select(void)
         }
     }
 
+#ifdef PLATFORM_PC
+    net_draw_select(sel_xpos);
+#endif
     if (game_mode == MG_PLAYER_SELECT) {
         s32 r = LoadTowerDone();
         if (r == 0) {
             if (done != 0 || psel_abort_req != 0) {
+#ifdef PLATFORM_PC
+    PC_COLS(0);
+#endif
                 DrawGlowText(1.0f, -0x100, 0xEA, "Loading...");
                 WritePlayerInfo(-1);
             }
@@ -2491,7 +3307,7 @@ s32 do_player_select(void)
         } else if (LastFinishedWorld == 8 && LastFinishedLevel == 3) {
             if (done != 0 || psel_abort_req != 0) {
                 EndTower();
-                for (i = 0; i < 4; i++) {
+                for (i = 0; i < MAX_PLAYERS; i++) {
                     inactivate_player(i);
                 }
                 init_attract_mode(0x8000);

@@ -28,6 +28,11 @@
 
 /* defined below */
 void AudioWithName(s32, s32, s32, s32, f32);
+#ifdef PLATFORM_PC
+#include "../../../port/host/narrator.h"
+#include "../../../port/host/net_game.h"
+#include "../../../port/host/host.h"
+#endif
 void AudioLoadStage(char*, s32);
 void BGPlayStream(void);
 void AudioWorldInit(void);
@@ -72,7 +77,11 @@ extern s32 AudioSFX3(s32, f32*, s32, s32);
 extern s32 AudioTrackPan(u32, s32);
 
 const ElevSound sElevPairNone = {-1, -1};
-long pantab[5] = {127, 127, 127, 127, 127};
+long pantab[MAX_PLAYERS + 1] = {127, 127, 127, 127, 127
+#ifdef PLATFORM_PC
+    , 127, 127, 127, 127
+#endif
+};
 char elev_desc[6][8] = {"MET", "ROPE", "CHAIN", "ICE", "STONE", "*ROCK"};
 static char letter[16] = "abcdefghijk";
 static char* MovieBanks[32] = {"title.s", "story.s", "wizmus.s", "valmus.s", "warmus.s", "arcmus.s", "grunt_a.s", "grunt_b.s", "grunt_c.s", "grunt_d.s", "demon_a", "demon_b.s", "demon_c.s", "demon_d.s", "key.s", "atari.s", "3dfxsplash.s", "kata-sor.s", "kata-kni.s", "kata-dwf.s", "kata-jes.s", "grunt_g.s", "demon_k.s", "grunt_i.s", "demon_i.s", "grunt_j.s", "grunt_h.s", "attr-newgame.s", "attr-playme.s", "gamegiveaway.s", "skorne2garm.s", "completion.s"};
@@ -461,6 +470,17 @@ void AudioGainedLevel(s32 player, s32 gained) {
 void AudioHelp(s32 player, s32 sound, s32 sound2) {
     s32 vol = pantab[player];
     f32 f;
+#ifdef PLATFORM_PC
+    s32 active = NumActivePlayers;
+
+    if (net_on()) {   /* that counts the heroes the level was made for; somebody may have come since */
+        s32 i;
+        for (active = 0, i = 0; i < MAX_PLAYERS; i++) {
+            active += players[i].state != 0;
+        }
+    }
+#define NumActivePlayers active
+#endif
 
     if (NumActivePlayers <= 1) {
         switch (sound) {
@@ -518,6 +538,9 @@ void AudioHelp(s32 player, s32 sound, s32 sound2) {
         }
     }
 }
+#ifdef PLATFORM_PC
+#undef NumActivePlayers
+#endif
 
 s32 AudioExp(s32 player, s32 type, s32 lv) {
     s32 id;
@@ -532,6 +555,12 @@ s32 AudioExp(s32 player, s32 type, s32 lv) {
 }
 
 void AudioKey(s32 player) {
+#ifdef PLATFORM_PC
+    if (net_remote(player)) {
+        return;   /* the hero's own PC sends this one (net_hero_sound) */
+    }
+    net_hero_sound(player, 0x25, 0x7F, 0x42);
+#endif
     AudioSFX2(0x25, pantab[player], 0x7F, 0x42);
 }
 
@@ -539,6 +568,12 @@ void AudioPickupRune(s32 player) {
     f32 volScale;
     f32 t;
 
+#ifdef PLATFORM_PC
+    if (net_remote(player)) {
+        return;   /* the hero's own PC sends this one (net_hero_sound) */
+    }
+    net_hero_sound(player, 0x28, 0x7F, 0x28);
+#endif
     AudioSFX2(0x28, pantab[player], 0x7F, 0x28);
     volScale = 0.5f;
     t = AudioSoundLength(0x28) - 1.0;
@@ -582,6 +617,12 @@ void AudioPickupSpecial(s32 player, s32 subtype, u32 sp) {
         }
         break;
     }
+#ifdef PLATFORM_PC
+    if (net_remote(player)) {
+        return;   /* the hero's own PC sends this one (net_hero_sound) */
+    }
+    net_hero_sound(player, id, vol, 0x42);
+#endif
     AudioSFX2(id, snd, vol, 0x42);
 }
 
@@ -592,24 +633,45 @@ void AudioPickupGold(s32 player, s32 value) {
     if (CurWorld == 0xC) {
         switch (value) {
         case 50:
-            id = bronze[player];
+            id = bronze[BASE_COLOR(player)];
             break;
         case 100:
-            id = silver[player];
+            id = silver[BASE_COLOR(player)];
             break;
         case 500:
         default:
-            id = gold[player];
+            id = gold[BASE_COLOR(player)];
             break;
         }
     }
+#ifdef PLATFORM_PC
+    if (net_remote(player)) {
+        return;   /* the hero's own PC sends this one (net_hero_sound) */
+    }
+    net_hero_sound(player, id, 0x7F, 0x42);
+#endif
     AudioSFX2(id, snd, 0x7F, 0x42);
 }
 
 void AudioPickup(s32 player) {
+#ifdef PLATFORM_PC
+    if (net_remote(player)) {
+        return;   /* the hero's own PC sends this one (net_hero_sound) */
+    }
+    net_hero_sound(player, 0x26, 0x7F, 0x42);
+#endif
     AudioSFX2(0x26, pantab[player], 0x7F, 0x42);
 }
 
+#ifdef PLATFORM_PC
+void AudioJunk(s32 player) {   /* junk costs gold: the buzzer, where the hero stands */
+    if (net_remote(player)) {
+        return;
+    }
+    net_hero_sound(player, 0xA, 0x7F, 0x42);
+    AudioSFX2(0xA, pantab[player], 0x7F, 0x42);
+}
+#endif
 
 void AudioOpenChest(f32 *pos) {
     AudioSFX3(0x2C, pos, 0x7F, 0x40);
@@ -1357,6 +1419,11 @@ void AudioHeartBeat(s32 player) {
     f32 v = players[player].health;
     s32 snd = pantab[player];
 
+#ifdef PLATFORM_PC
+    if (net_remote(player)) {
+        return;
+    }
+#endif
     if (v <= 10.0) {
         AudioSFX2(0, snd, 0xCA, 9);
     } else if (v < 25.0) {
@@ -1374,11 +1441,20 @@ void AudioPlayerDies(s32 player) {
 
     p = &players[player];
     if (p->state == 1) {
+#ifdef PLATFORM_PC
+        if (net_remote(player)) {
+            return;
+        }
+#endif
         AudioSFX(1, p->pos, 0x7F, 8);
         id = snd_dievox[p->char_type];
         if (p->flags & 0x400) {
             id = 0x62;
         }
+#ifdef PLATFORM_PC
+        net_hero_sound(player, 1, 0x7F, 8);
+        net_hero_sound(player, id, 0xE0, 7);
+#endif
         AudioSFX(id, p->pos, 0xE0, 7);
     }
 }
@@ -1386,7 +1462,13 @@ void AudioPlayerDies(s32 player) {
 
 void AudioPlayerHit(s32 player, s32 type) {
     if (players[player].state == 1) {
-        AudioSFX(snd_dmg[type][player], players[player].pos, 0x7F, 0x4A);
+#ifdef PLATFORM_PC
+        if (net_remote(player)) {
+            return;   /* the hero's own PC sends this one (net_hero_sound) */
+        }
+        net_hero_sound(player, snd_dmg[type][BASE_COLOR(player)], 0x7F, 0x4A);
+#endif
+        AudioSFX(snd_dmg[type][BASE_COLOR(player)], players[player].pos, 0x7F, 0x4A);
     }
 }
 
@@ -1496,6 +1578,12 @@ void AudioPlayerStolen(s32 me, s32 thief) {
 
     p = &players[me];
     if (!(p->flags & 0x400) && snd_stolen[p->char_type] >= 0) {
+#ifdef PLATFORM_PC
+        if (net_remote(thief)) {
+            return;
+        }
+        net_hero_sound(me, snd_stolen[p->char_type], 0xC0, 0x6E);
+#endif
         vol = AudioAng(p->pos);
         AudioQueAdd4(snd_stolen[p->char_type], 0xC0, vol, 0x6E, -1.0f, 1.0f);
     }
@@ -1513,6 +1601,12 @@ void AudioPlayerPoison(s32 player) {
         if (p->flags & 0x400) {
             id = 0x62;
         }
+#ifdef PLATFORM_PC
+    if (net_remote(player)) {
+        return;   /* the hero's own PC sends this one (net_hero_sound) */
+    }
+    net_hero_sound(player, id, 0xC0, 0x42);
+#endif
         AudioQueAdd4(id, 0xC0, vol, 0x42, -1.0f, 1.0f);
     }
 }
@@ -1526,10 +1620,18 @@ void AudioPlayerEatSFX(s32 player, s32 type) {
     Player *p = PlayerByIndex(player);
     s32 vol;
 
+#ifdef PLATFORM_PC
+    if (net_remote(player)) {
+        return;   /* the hero's own PC sends this one (net_hero_sound) */
+    }
+#endif
     if ((s32)RandInt(4) == 0) {
         if (!(p->flags & 0x400)) {
             if (snd_eat[p->char_type][type] >= 0) {
                 vol = AudioAng(p->pos);
+#ifdef PLATFORM_PC
+                net_hero_sound(player, snd_eat[p->char_type][type], 0xC0, 0x42);
+#endif
                 AudioQueAdd4(snd_eat[p->char_type][type], 0xC0, vol, 0x42, -1.0f, 1.0f);
             }
         }
@@ -1540,6 +1642,9 @@ void AudioPlayerEatSFX(s32 player, s32 type) {
             if (p->flags & 0x400) {
                 type = 0x61;
             }
+#ifdef PLATFORM_PC
+            net_hero_sound(player, type, 0xC0, 0x42);
+#endif
             AudioQueAdd4(type, 0xC0, vol, 0x42, -1.0f, 1.0f);
         }
     }
@@ -1557,6 +1662,12 @@ void AudioPlayerSeverePain(s32 player) {
             if (p->flags & 0x400) {
                 id = 0x60;
             }
+#ifdef PLATFORM_PC
+    if (net_remote(player)) {
+        return;   /* the hero's own PC sends this one (net_hero_sound) */
+    }
+    net_hero_sound(player, id, 0xE0, 0x3E);
+#endif
             AudioSFX(id, p->pos, 0xE0, 0x3E);
         }
     }
@@ -1575,6 +1686,12 @@ void AudioPlayerPain(s32 player) {
         if (p->flags & 0x400) {
             id = 0x60;
         }
+#ifdef PLATFORM_PC
+    if (net_remote(player)) {
+        return;   /* the hero's own PC sends this one (net_hero_sound) */
+    }
+    net_hero_sound(player, id, 0xE0, 0x64);
+#endif
         AudioQueAdd4(id, 0xE0, vol, 0x64, -1.0f, 1.0f);
     }
 }
@@ -1727,6 +1844,11 @@ void AudioRuneIsNear(f32 *pos) {
 }
 
 void AudioNeedFood(s32 param, s32 player) {
+#ifdef PLATFORM_PC
+    if (!net_voice(player, NET_VOICE_FOOD, param)) {
+        return;
+    }
+#endif
     switch (param) {
     default:
     case 0:
@@ -1747,6 +1869,11 @@ void AudioNeedFood(s32 param, s32 player) {
 void AudioWelcomeBack(s32 player, s32 withname) {
     s32 vol = pantab[player];
 
+#ifdef PLATFORM_PC
+    if (!net_voice(player, NET_VOICE_WELCOME, 2 | (withname != 0))) {
+        return;
+    }
+#endif
     if (withname != 0) {
         AudioWithName(0xC0084, player, -1, -1, 10.0f);
     } else if (GoodWizard <= 2) {
@@ -1757,6 +1884,11 @@ void AudioWelcomeBack(s32 player, s32 withname) {
 void AudioWelcome(s32 player, s32 withname) {
     s32 vol = pantab[player];
 
+#ifdef PLATFORM_PC
+    if (!net_voice(player, NET_VOICE_WELCOME, withname != 0)) {
+        return;
+    }
+#endif
     if (withname != 0) {
         AudioWithName(0xC0083, player, -1, -1, 10.0f);
     } else if (GoodWizard <= 2) {
@@ -1780,7 +1912,7 @@ void AudioWithName(s32 before, s32 player, s32 after, s32 after2, f32 max) {
     
     vol = pantab[player];
     type = players[player].character;
-    kind = players[player].class_id;
+    kind = BASE_COLOR(players[player].class_id);
     if (players[player].flags & 0x400) {
         id1 = -1;
         id2 = (before != -1) ? 0x1002A : 0x1002B;
@@ -1791,6 +1923,11 @@ void AudioWithName(s32 before, s32 player, s32 after, s32 after2, f32 max) {
         id1 = (before != -1) ? snd_pcolor1[kind] : snd_pcolor2[kind];
         id2 = (before != -1) ? snd_pname1[kind][type] : snd_pname2[kind][type];
     }
+#ifdef PLATFORM_PC
+    if (!(players[player].flags & 0x400) && id2 >= 0) { /* a new colour is said with its own word */
+        id2 |= narrator_word(players[player].class_id, before == -1) << NARRATOR_SHIFT;
+    }
+#endif
 
     if (before >= 0) {
         max = AudioNameQueAdd(before, vol, max);
@@ -1876,7 +2013,7 @@ void DoTimestopSound(void) {
     s32 h;
 
     state = 0;
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         if (players[i].state == 1 && players[i].hourglass_flag != 0) {
             for (j = 0; j < 4; j++) {
                 if (SandglassBlit[j] != 0) {
@@ -2060,11 +2197,13 @@ void LowerBGMusic(f32 time, f32 amt) {
 
 
 void AudioTuneUpdateVol(s32 vol) {
+#ifndef PLATFORM_PC   /* the PC's Music volume reaches a playing tune by itself */
     s32 temp = AudioPriExists(1);
 
     if (temp != 0) {
         AudioTrackMusicVol(temp, vol);
     }
+#endif
 }
 
 
@@ -2137,11 +2276,40 @@ void AudioSelect(s32 state) {
     }
 }
 
+#ifdef PLATFORM_PC
+extern s32 pc_keep_music;   /* audio.c */
+
+/* Each class has a sound bank of its own, which was loaded with the level for the heroes who stood in it then. Who comes
+ * later (a hero of another PC, somebody who joins in the middle) had no voice and no attack sounds. */
+static void pc_hero_banks(void) {
+    char part[16];
+    s32 i;
+
+    if (game_mode != MG_PLAY || end_of_stage != 0) {
+        return;
+    }
+    pc_keep_music = 1;
+    for (i = 0; i < MAX_PLAYERS; i++) {
+        if (players[i].state == 1) {
+            sprintf(part, "PLAYER%d", (int)i + 1);
+            if (AudioReplaceBank(part, player_desc_uc[players[i].char_type], 2) != 2) {
+                AudioStillLoading(0);
+                host_log("sound: player %d's %s\n", (int)i + 1, player_desc_uc[players[i].char_type]);
+            }
+        }
+    }
+    pc_keep_music = 0;
+}
+#endif
+
 void BGMusicUpdate(void) {
     f32 newVolF;
     s32 volDelta;
     s32 vol;
 
+#ifdef PLATFORM_PC
+    pc_hero_banks();
+#endif
     if (AudioEnabled() != 0 && BGMusicIdx >= 0) {
         BGPlayStream();
         if (attn_change_now == 1 && attn_area != BGMusicArea && level_data->audio->nareas > 1) {
@@ -2211,7 +2379,7 @@ void AudioLoadStage(char *desc, s32 bgload) {
     if (bgload == 0) {
         AudioQueEmpty();
     }
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         p = &players[i];
         if (p->state != 0 && p->state != 2) {
             sprintf(tbuf1, "PLAYER%d", i + 1);

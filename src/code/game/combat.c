@@ -12,6 +12,9 @@
 #include "code/game/gauntworld.h"
 #include "code/game/items.h"
 #include "code/game/enemy.h"
+#ifdef PLATFORM_PC
+#include "code/game/critter.h"
+#endif
 #include "code/game/psfx.h"
 #include "code/game/sfx.h"
 #include "code/game/clock.h"
@@ -22,6 +25,11 @@
 #include "code/mb/vsprintf.h"
 #include "game/libc.h"
 #include "game/vec3f.h"
+#ifdef PLATFORM_PC
+#include "../../../port/host/coop.h"
+#include "../../../port/host/net_game.h"
+#include "../../../port/host/trialmods.h"
+#endif
 
 
 #ifndef offsetof
@@ -216,7 +224,20 @@ MissileInfo BossElecMissileInfo =
 {0x2, 50.0f, 40.0f, 2.0f, 0.0f, {0.0f, 0.0f, 0.0f}, 0.0f, 0, 0, 5};
 MissileInfo BossAcidMissileInfo =
 {0x4, 50.0f, 40.0f, 2.0f, 0.0f, {0.0f, 0.0f, 0.0f}, 0.0f, 0, 0, 5};
+#ifdef PLATFORM_PC
+u32 streak_color[NUM_COLORS] = {0x00FFFF00, 0x000000FF, 0x00FF0000, 0x0000FF00, 0x0000E0D0, 0x00A000FF, 0x00FF6000, 0x00FFFFFF};
+/* the light a hero's own attack throws on the walls (SfxSetLight), in the hero's color */
+f32 *pc_hero_light(s32 color) {
+    static f32 light[3];
+    s32 i;
+    for (i = 0; i < 3; i++) {
+        light[i] = (streak_color[color] >> (16 - 8 * i) & 0xFF) * (2.0f / 255.0f);
+    }
+    return light;
+}
+#else
 u32 streak_color[4] = {0x00FFFF00, 0x000000FF, 0x00FF0000, 0x0000FF00};
+#endif
 u32 streak_alpha[8] = {0x40, 0x40, 0xC0, 0x40, 0x40, 0x40, 0xC0, 0x40};
 f32 pojo_offset[3] = {0.0f, -0.5f, -1.25f};
 f32 color[3] = {2.0f, 0.0f, 0.0f};
@@ -225,16 +246,20 @@ f32 color[3] = {2.0f, 0.0f, 0.0f};
 /* needs #pragma cplusplus on: without it (C mode, extern "C" block removed) the .bss block is laid out EnemyMissileTree, PlayerMissileTreeInfo, FamiliarSpit, ... instead of definition order, shifting the offsets InitPlayerMissiles and PlayerStartMissile use ; no pragma-free source found */
 #pragma push
 #pragma cplusplus on
+#ifndef PLATFORM_PC
 extern "C" {
+#endif
 s32 pmissile_sfxidx[5];
-s32 WeapThrowFx[4][5];
-void* WeapHoldFxTree[4][5];
-void* FamiliarSpit[5];
-void* FamiliarTree[4][2];
+s32 WeapThrowFx[MAX_PLAYERS][5];
+void* WeapHoldFxTree[MAX_PLAYERS][5];
+void* FamiliarSpit[MAX_PLAYERS + 1]; /* per player; the last is the phoenix's fireball */
+void* FamiliarTree[MAX_PLAYERS][2];
 void* EnemyMissileTree[28][3];
-MissileTreeInfo PlayerMissileTreeInfo[4];
+MissileTreeInfo PlayerMissileTreeInfo[MAX_PLAYERS];
 
+#ifndef PLATFORM_PC
 }
+#endif
 #pragma pop
 
 /* ---- .sbss ---- */
@@ -275,15 +300,31 @@ void PlayerDamagedEnemy(Player *pp, Enemy *ep, s32 e_oldstate, s32 kill, s32 clo
     }
     if (close != 0) {
         if (kill != 0) {
+#ifdef PLATFORM_PC
+            coop_add_xp(pp->index, exp_killed_by_attack[idx], 1, 1);
+#else
             AddExp(pp->index, exp_killed_by_attack[idx], 1);
+#endif
         } else {
+#ifdef PLATFORM_PC
+            coop_add_xp(pp->index, exp_damaged_by_attack[idx], 1, 1);
+#else
             AddExp(pp->index, exp_damaged_by_attack[idx], 1);
+#endif
         }
     } else {
         if (kill != 0) {
+#ifdef PLATFORM_PC
+            coop_add_xp(pp->index, exp_killed_by_weapon[idx], 0, 1);
+#else
             AddExp(pp->index, exp_killed_by_weapon[idx], 0);
+#endif
         } else {
+#ifdef PLATFORM_PC
+            coop_add_xp(pp->index, exp_damaged_by_weapon[idx], 0, 1);
+#else
             AddExp(pp->index, exp_damaged_by_weapon[idx], 0);
+#endif
         }
     }
 }
@@ -314,9 +355,17 @@ void PlayerDamagedItem(Player *pp, Item *ip, s32 kill) {
             idx = 0;
         }
         if (kill != 0) {
+#ifdef PLATFORM_PC
+            coop_add_xp(pp->index, exp_killed_by_weapon[idx] * 5, 0, 1);
+#else
             AddExp(pp->index, exp_killed_by_weapon[idx] * 5, 0);
+#endif
         } else {
+#ifdef PLATFORM_PC
+            coop_add_xp(pp->index, exp_damaged_by_weapon[idx] * 5, 0, 1);
+#else
             AddExp(pp->index, exp_damaged_by_weapon[idx] * 5, 0);
+#endif
         }
         break;
     case 1:
@@ -473,7 +522,7 @@ s32 MissileCollideEnemy(f32 weaprad, f32 *startp, f32 *endp, f32 *resp, s32 owne
     dy = endp[1] - startp[1];
     sqspeedxz = dx * dx + dz * dz;
     sqspeedy = dy * dy;
-    for (i = first; i < 25; i++) {
+    for (i = first; i < ENEMY_SLOTS; i++) {
         p = &enemies[i];
         if (p->state != 1 && p->state != 6) {
             continue;
@@ -510,7 +559,7 @@ Player *MissileCollidePlayer(f32 weaprad, f32 *startp, f32 *endp, f32 *resp) {
     s32 i;
     u8 *base = (u8 *)players;
 
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         Player *pp = (Player *)(base + i * sizeof(Player));
         if (pp->state == 1 && LineHitsPlayer(pp, startp, endp, resp, weaprad) != 0) {
             return pp;
@@ -621,6 +670,9 @@ s32 EnemyStartMissile(Enemy *ep, f32 *target, f32 *startpos, s32 mtype) {
         Errorf("ENEMY %d HAS NO MISSILE TYPE %d", ep->type, mtype);
         return 0;
     }
+#ifdef PLATFORM_PC
+    net_enemy_shot(ep, mtype, target, startpos);
+#endif
     speed = def->speed * level_data->ene_mspeed;
     invspeed = 1.0 / speed;
     dir[0] = target[0] - startpos[0];
@@ -713,6 +765,9 @@ s32 EnemyStartMissile(Enemy *ep, f32 *target, f32 *startpos, s32 mtype) {
         return 0;
     }
     damage = def->damage;
+#ifdef PLATFORM_PC
+    damage *= coop_enemy_damage() * tm_enemy_hurts(ep - enemies);
+#endif
     if (EnemyShrink < 1.0) {
         damage *= 0.5;
     }
@@ -723,6 +778,9 @@ s32 EnemyStartMissile(Enemy *ep, f32 *target, f32 *startpos, s32 mtype) {
         dmgtype |= 0x40000;
     }
     shot = StartMissile(0, pos2, dir, dmgtype, def, mtree, 0, fxflags, speed, damage);
+#ifdef PLATFORM_PC
+    tm_shot(shot, ep - enemies);
+#endif
     if (EnemyShrink < 1.0) {
         ScaleFX(shot, EnemyShrink, EnemyShrink, EnemyShrink);
     }
@@ -733,6 +791,40 @@ s32 EnemyStartMissile(Enemy *ep, f32 *target, f32 *startpos, s32 mtype) {
 }
 
 typedef struct { f32 x, y, z; } Vec3f_PlayerMissile;
+
+#ifdef PLATFORM_PC
+/* The enemy the hero throws at (pmotion.c), or -1. The original aims every throw at a point 15 or more units away and halves
+ * a downward aim, so on ground that falls by a unit or two the shot flew over low enemies (maggots, rats, scorpions), with the
+ * Valkyrie, Archer and Jester most of all. A throw that would pass above or below its target now goes to its middle; all
+ * others stay as they were. */
+s32 pc_throw_target = -1;
+extern s32 pc_mouse_aimed[MAX_PLAYERS];   /* controls.c */
+
+static void pc_throw_at_target(f32 *from, f32 *dir, f32 speed, f32 weight, f32 rad) {
+    const Enemy *e;
+    f32 dx, dz, along, side, t, off;
+
+    if (pc_throw_target < 0 || pc_throw_target >= ENEMY_SLOTS) {
+        return;
+    }
+    e = &enemies[pc_throw_target];
+    if (e->state != 1 && e->state != 6) {
+        return;
+    }
+    dx = e->objgrp.coll_pos[0] - from[0];
+    dz = e->objgrp.coll_pos[2] - from[2];
+    along = dx * dir[0] + dz * dir[2];    /* dir's level part has length 1 here */
+    side = dx * dir[2] - dz * dir[0];
+    if (along < 1.0f || fabsf(side) > e->rad + rad) {
+        return;
+    }
+    t = along / speed;
+    off = from[1] + dir[1] * along - 0.5f * weight * t * t - e->objgrp.coll_pos[1];
+    if (fabsf(off) > 0.8f * (e->hht + rad)) {
+        dir[1] -= off / along;
+    }
+}
+#endif
 
 s32 PlayerStartMissile(Player *pp, f32 *dir, s32 dmgtype, s32 offsetflag, f32 attdist, f32 power) {
     u8 unused1[4];
@@ -766,9 +858,9 @@ s32 PlayerStartMissile(Player *pp, f32 *dir, s32 dmgtype, s32 offsetflag, f32 at
     if (pp->flags & 0x400) {
         MulVecMat3((f32 *)(data + 0x13B0), (f32 *)&pos0, pp->mat);
     } else if (offsetflag == 1) {
-        MulVecMat3((f32 *)(((u8 *)PlayerData[pp->index]) + 0x5C), (f32 *)&pos0, pp->mat);
+        MulVecMat3((f32 *)(((u8 *)PlayerData[pp->index]) + offsetof(plyr_data, weapon_offset)), (f32 *)&pos0, pp->mat);
     } else if (offsetflag == 2) {
-        MulVecMat3((f32 *)(((u8 *)PlayerData[pp->index]) + 0x158), (f32 *)&pos0, pp->mat);
+        MulVecMat3((f32 *)(((u8 *)PlayerData[pp->index]) + offsetof(plyr_data, turboa_offset)), (f32 *)&pos0, pp->mat);
     } else {
         pos0.x = 0.0f;
         pos0.y = 0.0f;
@@ -824,7 +916,15 @@ s32 PlayerStartMissile(Player *pp, f32 *dir, s32 dmgtype, s32 offsetflag, f32 at
         dir[0] *= inv;
         dir[2] *= inv;
         dir[1] = invWeight * (0.5 * grav * t + (dir[1] + yoff) * (speed * inv));
+#ifdef PLATFORM_PC
+        pc_throw_at_target((f32 *)&pos2, dir, speed, grav, minfo->collisionRadius);
+#endif
     }
+#ifdef PLATFORM_PC
+    if (pc_mouse_aimed[pp->index & 7]) {
+        pc_boss_throw(pp->index & 7, (f32 *)&pos2, dir, speed, minfo->weight, minfo->collisionRadius);
+    }
+#endif
     if (pp->flags & 0x8000) {
         mtree = BossElecTree;
         fxflags |= 0x10000;
@@ -832,7 +932,7 @@ s32 PlayerStartMissile(Player *pp, f32 *dir, s32 dmgtype, s32 offsetflag, f32 at
         mtree = BossAcidTree;
         fxflags |= 0x10000;
     } else if (pp->flags & 0x400) {
-        mtree = FamiliarSpit[4];
+        mtree = FamiliarSpit[MAX_PLAYERS];
         fxflags |= 0x10000;
     } else if ((dmgtype & 0x100000) && !(dmgtype & 0x2000000)) {
         mtree = BallistaTree;
@@ -981,7 +1081,7 @@ s32 StartMissile(s32 idx, f32 *pos, f32 *dir, u32 type, MissileInfo *minfo, void
                 }
             }
         }
-        SfxSetStreak(h, x, color, alpha, 0.0f, *(f32 *)(((u8 *)PlayerData[idx - 1]) + 0x17C));
+        SfxSetStreak(h, x, color, alpha, 0.0f, *(f32 *)(((u8 *)PlayerData[idx - 1]) + offsetof(plyr_data, streakfwdmul)));
     }
     return h;
 }
@@ -1095,7 +1195,7 @@ void InitPlayerMissiles(void* pp)
     FamiliarTree[idx][0] = AtreeMatch(weaponWad, "FAMILIAR1", 1);
     FamiliarTree[idx][1] = AtreeMatch(weaponWad, "FAMILIAR2", 1);
     FamiliarSpit[idx] = AtreeMatch(weaponWad, "FAMILIAR_SPIT", 1);
-    FamiliarSpit[4] = AtreeMatch(weapon_anim, "PHOENIX_FBALL", 1);
+    FamiliarSpit[MAX_PLAYERS] = AtreeMatch(weapon_anim, "PHOENIX_FBALL", 1);
     if (err) {
         FatalErrorC("InitPlayerMissiles failed.", 0x800000);
     }
@@ -1103,5 +1203,9 @@ void InitPlayerMissiles(void* pp)
 
 
 void ResetPlayerMissiles(void) {
+#ifdef PLATFORM_PC
+    memset(PlayerMissileTreeInfo, 0, sizeof(PlayerMissileTreeInfo));
+#else
     memset(PlayerMissileTreeInfo, 0, 0x20);
+#endif
 }

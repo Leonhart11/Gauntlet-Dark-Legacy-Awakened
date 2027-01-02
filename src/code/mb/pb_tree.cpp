@@ -3,6 +3,10 @@
 #include "code/mb/ml_fmath.h"
 #include "code/mb/mb_poly.h"
 #include "code/mb/mb_window.h"
+#ifdef PLATFORM_PC
+#include "code/mb/mb_camera.h"
+#include "code/mb/mb_model.h"
+#endif
 #include "code/mb/mb_objects.h"
 #include "code/mb/mb_tree.h"
 #include "code/mb/mb_font.h"
@@ -122,8 +126,18 @@ u32 view_flag[0x180];      /* 0x802C8DF8  node-vis bitmask, set in pbRenderNode;
 /* 0x800C79E4  pbTreeTraverse: per-frame render traversal entry.  Seeds the
  * matrix stack from the current window camera, resets the traversal state,
  * then walks the whole tree from the root. */
+#ifdef PLATFORM_PC
+#include "../../../port/host/perf.h"
+extern "C" float gfx_sub_share(void);
+extern "C" int gfx_paces_frames(void);
+extern "C" void tm_world(void);
+static int s_whole_view;   /* the game's own picture is being drawn, not a window or a small picture of one thing */
+#endif
 void pbTreeTraverse(void)
 {
+#ifdef PLATFORM_PC
+    s_whole_view = gfx_sub_share() <= 0.0f && !gfx_paces_frames();
+#endif
     InitSortObjects();
     CopyMat4(MboxWinPtr->cammat, (f32 *)matrix_stack);
     node_flags[0] = 1;
@@ -137,7 +151,32 @@ void pbTreeTraverse(void)
     pbTraverseDrawObjects((PBTREENODE *)MBNodeHead, 0, 1);
     pb_draw_count = 0;
     pbPageEnd(1);
+#ifdef PLATFORM_PC
+    s_whole_view = 0;
+#endif
 }
+
+#ifdef PLATFORM_PC
+/* port/host/itemicon.c: one node and what hangs from it, without the rest of the scene */
+extern "C" void pc_tree_draw_alone(void* node)
+{
+    InitSortObjects();
+    CopyMat4(MboxWinPtr->cammat, (f32 *)matrix_stack);
+    node_flags[0] = 1;
+    matrix_level = 0;
+    alpha_tree_dist = -1.0f;
+    clear_alpha_dist = 0;
+    pbNextTexPage();
+    pbLoadPalettes();
+    pbLoadLightMaps();
+    pbPageEnd(0);
+    pbTraverseDrawObjects((PBTREENODE *)node, 0, 0);
+    MBDrawDistObjects();
+    MBDrawSortObjects();
+    pb_draw_count = 0;
+    pbPageEnd(1);
+}
+#endif
 
 /* 0x800C7A70  pbTraverseDrawObjects: recursive sibling-list walker with the
  * Xbox PushMatrix/PopMatrix statics inlined.  doparent 0 = walk this sibling
@@ -226,6 +265,9 @@ void pbRenderNode(PBTREENODE* node)
     u32 fl;
     PBGLOBAL* win;
     mat44* mat;
+#ifdef PLATFORM_PC
+    int l;
+#endif
 
     mat = &matrix_stack[matrix_level];
     fp = &node_flags[matrix_level];
@@ -244,10 +286,30 @@ void pbRenderNode(PBTREENODE* node)
         break;
 
     case 2:
+#ifdef PLATFORM_PC
+        l = MBDrawObjectTest((mbnode *)node, mat, (fl << 31) >> 31);
+        if (!l) {
+#else
         if (!MBDrawObjectTest((mbnode *)node, mat, (fl << 31) >> 31)) {
+#endif
             skiped_nodes++;
             break;
         }
+#ifdef PLATFORM_PC
+        if (l == 1 && s_whole_view && pc_out_of_sight((f32 *)mat, (mbnode *)node)) { /* solid, and nothing of it to be seen */
+            g_perf.beside++;
+            if (alpha_tree_dist >= 0.0) {
+                alpha_tree_dist_add -= 1.0;
+            }
+            break;
+        }
+        if (pc_outside_window((f32 *)mat, ((mbnode *)node)->data.romobj->BndRad)) { /* counted, not drawn */
+            if (alpha_tree_dist >= 0.0) {
+                alpha_tree_dist_add -= 1.0;
+            }
+            break;
+        }
+#endif
         if (alpha_tree_dist >= 0.0) {
             MBSetupObject((mbnode *)node, (MBObjEntry *)mat, fl & 1, alpha_tree_dist,
                           alpha_tree_dist_add);
@@ -264,12 +326,12 @@ void pbRenderNode(PBTREENODE* node)
         break;
 
     case 14:
-        if (!MBDrawPsysTest((mbnode*)node, (s32)mat)) {
+        if (!MBDrawPsysTest((mbnode*)node, (sptr)mat)) {
             skiped_nodes++;
             break;
         }
         if (EnableDrawPsys != 0) {
-            MBTraversePsys((mbnode*)node, (s32)mat);
+            MBTraversePsys((mbnode*)node, (sptr)mat);
         }
         break;
 
@@ -298,6 +360,11 @@ void pbRenderNode(PBTREENODE* node)
         break;
 
     case 13:
+#ifdef PLATFORM_PC
+        if ((mbnode *)node == MBBlitDefaultNode) {
+            tm_world();   /* the 3D view is done; the panels, the text and the scrolls come now and stay bright */
+        }
+#endif
         if (EnableDrawBlit != 0) {
             MBDrawBlits((mbnode *)node);
         }

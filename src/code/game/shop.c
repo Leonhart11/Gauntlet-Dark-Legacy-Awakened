@@ -3,6 +3,41 @@
  * the Xbox order; the three small helpers at the end correspond to the first
  * Xbox SHOP.OBJ functions. Players are typed through code/game/player.h. */
 #include "common.h"
+#ifdef PLATFORM_PC
+#include "../../../port/host/menu_pc.h"
+#include "../../../port/host/cols.h"
+#include "../../../port/host/net_game.h"
+#include "../../../port/host/chat.h"
+int pc_pad_keyboard_player(void);   /* pad.c */
+double host_seconds(void);
+int host_frame_number(void);
+static s32 pc_shop_click_here(s32 player);
+/* a left click that goes on from one of the shop's "Continue" pages. Only one made once the page has said "Continue" for a
+   moment: a double click, or one made while something loaded, does not skip the next page */
+#define PC_SHOP_CLICK_WAIT 0.4
+static s32 pc_shop_click(s32 player);
+/* the stats that count up: 1 while the player holds the button (or the left mouse button), PC_STATS_FAST times as fast; 2
+   for a short press, the final numbers at once. Asked once a frame while a page still counts */
+#define PC_STATS_TAP 0.25
+#define PC_STATS_FAST 6   /* as the game's own FINAL STATS (do_stats_display) */
+static s32 pc_stats_hurry(s32 player);
+static s32 pc_stats_go_on(s32 player);
+/* how far a stats page is, told to the other PCs: the stage + 1 in the low bits (piles full, or lines up) and these */
+#define PC_STAGE_FAST 0x10
+#define PC_STAGE_SKIPPED 0x20
+#define PC_STAGE_DONE 0x40
+s32 pc_shop_stage(s32 player);
+static void pc_stats_tell(s32 player, s32 stage, s32 done);
+static s32 pc_stats_lines(s32 sub, s32 first);
+static s32 pc_stats_follow(s32 player, s32 sub, s32 first);
+static void pc_stats_word(s32 player, s32 done, s32 x, s32 y);
+/* the picture before "Continue": the left button for the mouse, else Enter */
+static void pc_shop_click_hint(s32 player) {
+    if (player == pc_pad_keyboard_player()) {
+        pc_menu_click_accepts(pc_mouse_hand() && !chat_typing());
+    }
+}
+#endif
 #include "code/game/shop.h"
 #include "code/game/controls.h"
 #include "code/game/player.h"
@@ -49,7 +84,14 @@ s32 player_can_buy_item(s32 player, ShopItem *item);
 /* .sdata 0x80343E00-0x80343E18 */
 s32 shop_dim_dy = 0x40;
 s32 shop_topy = 0x48;
+#ifdef PLATFORM_PC
+s32 shop_boty = 0xBC;   /* the list stands higher than on the GameCube: the button prompts are under it */
+#include "../../../port/host/settings.h"
+#define SHOP_FADE_Y (shop_boty + 0x10)   /* items below this fade out */
+#else
 s32 shop_boty = 0xE0;
+#define SHOP_FADE_Y shop_boty
+#endif
 s32 PILE_TOPY = 0x70;
 s32 PILE_BOTY = 0x140;
 s32 PILE_MINY = 0x14;
@@ -67,27 +109,30 @@ s32 buyvoice;
 /* .bss 0x802897D0-0x8028B5D0. Functions reach these per-player arrays from
  * cursor_y's address plus an offset; tbuf (PS2 shop.c name, same position) is never used, but its
  * 0x40 bytes keep the later arrays at their offsets. */
-static s32 cursor_y[4];
-static s32 top_y[4];
-static s32 curfreeze[4];
-static s32 scroll_flag[4];
-static s32 last_available[4];
-static s32 pile_maxy[4][3];
-static s32 pile_cury[4][3];
-static s32 pile_val[4][3];
-static s32 pile_type[4][3];
+static s32 cursor_y[MAX_PLAYERS];
+static s32 top_y[MAX_PLAYERS];
+static s32 curfreeze[MAX_PLAYERS];
+static s32 scroll_flag[MAX_PLAYERS];
+static s32 last_available[MAX_PLAYERS];
+static s32 pile_maxy[MAX_PLAYERS][3];
+static s32 pile_cury[MAX_PLAYERS][3];
+static s32 pile_val[MAX_PLAYERS][3];
+static s32 pile_type[MAX_PLAYERS][3];
 static u8 tbuf[0x40];
-static s32 player_shop_state[4][0xC0];
-static s32 shopitem_ypos[4][0x40];
-static s32 skipitem_flag[4][0x40];
-static s32 highlight_timer[4][0x40];
-static void *shop_item_blits[4][0x40];
-static s32 shop_misc_blits[4][6];
-static s32 shop_bg[4][5];
+static s32 player_shop_state[MAX_PLAYERS][0xC0];
+static s32 shopitem_ypos[MAX_PLAYERS][0x40];
+static s32 skipitem_flag[MAX_PLAYERS][0x40];
+static s32 highlight_timer[MAX_PLAYERS][0x40];
+static void *shop_item_blits[MAX_PLAYERS][0x40];
+static sptr shop_misc_blits[MAX_PLAYERS][6];
+static sptr shop_bg[MAX_PLAYERS][5];
 
 
 /* The first part name doubles as the .rodata base the functions index. */
 const char sShpGold[12] = "SHP_GOLD";
+#ifdef PLATFORM_PC
+extern const char sShopText[0x98];
+#endif
 ShopMisc shop_misctab[6] = {
     { (char *)sShpGold, 0, 0x140, -10 },
     { "SHP_BONES", 0, 0x140, -10 },
@@ -96,11 +141,26 @@ ShopMisc shop_misctab[6] = {
     { "SHOP_SCROLL_2", 0, 0x100, -20 },
     { "S2_BORDER", 0, 0x100, -40 },
 };
+#ifdef PLATFORM_PC
+s32 shop_lx[MAX_PLAYERS] = { 0, 0x80, 0x100, 0x180, 0x200, 0x280, 0x300, 0x380 };
+s32 shop_cx[MAX_PLAYERS] = { 0x40, 0xC0, 0x140, 0x1C0, 0x240, 0x2C0, 0x340, 0x3C0 };
+s32 shop_rx[MAX_PLAYERS] = { 0x7A, 0xFA, 0x17A, 0x1FA, 0x27A, 0x2FA, 0x37A, 0x3FA };
+char *pcol[7] = { "YEL", "BLU", "RED", "GRE", "Gold", "Kills", "Exp." };
+#else
 s32 shop_lx[4] = { 0, 0x80, 0x100, 0x180 };
 s32 shop_cx[4] = { 0x40, 0xC0, 0x140, 0x1C0 };
 s32 shop_rx[4] = { 0x7A, 0xFA, 0x17A, 0x1FA };
 char *pcol[7] = { "YEL", "BLU", "RED", "GRE", "Gold", "Kills", "Exp." };
+#endif
 s32 pile_ypos[4] = { 0x20, 0x34, 0x48, 0x5C };
+#ifdef PLATFORM_PC
+#include "../../../port/host/rewards.h"
+#define MaxKeysPerPlayer rewards_most_keys(p->index)
+#define MaxPotionsPerPlayer rewards_most_potions(p->index)
+#define PC_STAT_MOST(kind) rewards_stat(p->index, kind)
+#else
+#define PC_STAT_MOST(kind) 999.0
+#endif
 ShopPair shop_powerup_map[64] = { {0,0}, {0,0}, {0x5,0x200000}, {0,0}, {0,0}, {0,0}, {0,0}, {0,0}, {0,0}, {0x6,0x20000}, {0x9,0x80}, {0x5,0x20000000}, {0x5,0x80000}, {0x5,0x10000000}, {0x6,0x400000}, {0x6,0x200000}, {0,0}, {0,0}, {0x9,0x1}, {0,0}, {0x5,0x1}, {0x5,0x2}, {0x5,0x3}, {0x5,0x4}, {0x5,0x100000}, {0x9,0x10}, {0x9,0x40}, {0x9,0x20}, {0x9,0x10000}, {0,0}, {0x9,0x4}, {0x6,0x10000}, {0x9,0x2}, {0x6,0x2008}, {0x5,0x400000}, {0x6,0x80000}, {0x9,0x200000}, {0x9,0x400000}, {0x9,0x100000}, {0x9,0x8} };
 
 
@@ -166,6 +226,200 @@ static inline void remove_shop_player_blits(s32 i) {
 }
 
 
+#ifdef PLATFORM_PC
+/* the column of a hero of another PC: it shows the page their owner is on; what they buy stays between them and the shop */
+static void pc_shop_follow(s32 i, Player *p) {
+    s32 page = net_shop_page(i);
+    char *what = NULL;
+    if (page > p->shop_x) {
+        if (p->shop_x == 0) {
+            init_piles(i);
+        }
+        if (page >= 4) {
+            hide_piles(i);
+        }
+        if (p->shop_x == 0 || page >= 4) {
+            p->shop_sub = 0;
+        }
+        p->shop_x = page;
+    }
+    page = p->shop_x;
+    if (page == 0) {
+        what = "is on the way";
+    } else if (page < 4) {
+        show_piles(i);
+    } else if (page == 4) {
+        shop_show_lv(p, 0);
+    } else if (page < 8) {
+        what = "is shopping";
+    } else if (page == 8) {
+        shop_show_lv(p, 1);
+    } else if (page < 13) {
+        what = "checks items";
+    } else if (page == 0x14) {
+        shop_show_final_stats(p);
+    } else {
+        what = "is ready";
+        p->state = 5;
+    }
+    if (what != NULL) {
+        DrawGlowText(0.6f, -shop_cx[i], 0x90, (char *)net_hero_name(i));
+        DrawGlowText(0.45f, -shop_cx[i], 0xA8, what);
+    }
+}
+
+static void pc_shop_column_gone(s32 i) {
+    if (shop_misc_blits[i][0] != NULL) {
+        remove_shop_player_blits(i);
+        if (shop_bg[i][4] != 0) {
+            MBBlitSetHide((MBBlit *)shop_bg[i][4], 1);
+        }
+    }
+}
+#endif
+
+#ifdef PLATFORM_PC
+/* a click where the pointer is counts for this player: over their own column, and for the player with the mouse everywhere
+   but over the column of another hero of this PC */
+static s32 pc_shop_click_here(s32 player) {
+    const PcMouse* m = pc_mouse();
+    s32 col = m->inside && m->x >= 0 ? m->x / 128 : -1;
+    if (chat_typing()) {
+        return 0;
+    }
+    if (col == player) {
+        return 1;
+    }
+    return player == pc_pad_keyboard_player() &&
+           !(col >= 0 && col < MAX_PLAYERS && (players[col].state == 1 || players[col].state == 5) && !net_remote(col));
+}
+static s32 pc_shop_click(s32 player) {
+    static struct { s32 page, frame; double since; } up[MAX_PLAYERS];
+    s32 now = host_frame_number();
+    pc_menu_owns_mouse();
+    if (up[player].page != players[player].shop_x || now - up[player].frame > 2) {
+        up[player].page = players[player].shop_x;
+        up[player].since = host_seconds();
+    }
+    up[player].frame = now;
+    return pc_mouse()->lclick && host_seconds() - up[player].since >= PC_SHOP_CLICK_WAIT && pc_shop_click_here(player);
+}
+
+static double pc_stats_skipped[MAX_PLAYERS];   /* when a short press showed the final numbers */
+static struct { s32 page, frame, how, at; } pc_stats_at[MAX_PLAYERS];   /* this PC's heroes: how = PC_STAGE_FAST or _SKIPPED */
+
+static void pc_stats_page(s32 player) {
+    s32 now = host_frame_number();
+    if (pc_stats_at[player].page != players[player].shop_x || now - pc_stats_at[player].frame > 2) {
+        pc_stats_at[player].page = players[player].shop_x;
+        pc_stats_at[player].how = 0;
+        pc_stats_at[player].at = 1;
+    }
+    pc_stats_at[player].frame = now;
+}
+
+s32 pc_shop_stage(s32 player) {
+    return pc_stats_at[player].page == players[player].shop_x ? pc_stats_at[player].at : 1;
+}
+
+static void pc_stats_tell(s32 player, s32 stage, s32 done) {
+    if (!net_remote(player)) {
+        pc_stats_page(player);
+        if (done) {
+            pc_stats_at[player].how &= ~PC_STAGE_FAST;
+        }
+        pc_stats_at[player].at = (stage + 1) | pc_stats_at[player].how | (done ? PC_STAGE_DONE : 0);
+    }
+}
+
+/* the pages whose lines come up one after the other, 60 ticks each from `first` on: how many are up at `sub` */
+static s32 pc_stats_lines(s32 sub, s32 first) {
+    s32 n = sub > first ? 1 + (sub - first - 1) / 60 : 0;
+    return n < 8 ? n : 8;
+}
+
+/* the page's time for a hero of another PC: never past the line their owner sees, and never behind it. A version that
+   does not say it, or no word yet: the page just runs */
+static s32 pc_stats_follow(s32 player, s32 sub, s32 first) {
+    s32 at = net_shop_stage(player);
+    s32 n = (at & 0xF) - 1;
+    if (n < 0) {
+        return sub;
+    }
+    if (at & PC_STAGE_DONE) {
+        return sub < 90 + 5 * 60 ? 90 + 5 * 60 : sub;
+    }
+    if (at & PC_STAGE_FAST) {
+        sub += vb_elapsed * (PC_STATS_FAST - 1);
+    }
+    if (n > 0 && sub <= first + 60 * (n - 1)) {
+        sub = first + 60 * (n - 1) + 1;
+    }
+    return sub > first + 60 * n ? first + 60 * n : sub;
+}
+
+/* where "Continue" comes: "Skip" while this PC's hero still counts, and what the owner of another PC's hero is doing */
+static void pc_stats_word(s32 player, s32 done, s32 x, s32 y) {
+    if (net_remote(player)) {
+        s32 at = net_shop_stage(player);
+        char *what = at & PC_STAGE_SKIPPED ? "Skipped" : at & PC_STAGE_DONE ? "Done" : at & PC_STAGE_FAST ? "Speeding Up" : NULL;
+        if (what != NULL) {
+            DrawTextScaled(-shop_cx[player], y, 6, 0xFFFFFF, 0.45f, what);
+        }
+    } else if (!done) {
+        pc_shop_click_hint(player);
+        MBNewTempBlit(button_x_tex, x, y, 0x10, 0x10);
+        DrawTextScaled(x + 0x18, y, 6, 0xFFFFFF, 0.5f, "Skip");
+    }
+}
+
+static s32 pc_stats_hurry(s32 player) {
+    static struct { s32 page, frame, ready; double since; } press[MAX_PLAYERS];
+    s32 now = host_frame_number();
+    s32 held = (PlayerControl[player].levels & 0x2000000) != 0 || (pc_mouse()->ldown && pc_shop_click_here(player));
+    pc_menu_owns_mouse();
+    pc_stats_page(player);
+    pc_stats_at[player].how &= ~PC_STAGE_FAST;
+    if (press[player].page != players[player].shop_x || now - press[player].frame > 2) {
+        press[player].page = players[player].shop_x;
+        press[player].ready = 0;   /* a button still held from before the page does nothing until it is let go */
+        press[player].since = 0.0;
+    }
+    press[player].frame = now;
+    if (!held) {
+        s32 tap = press[player].since > 0.0 && host_seconds() - press[player].since < PC_STATS_TAP;
+        press[player].ready = 1;
+        press[player].since = 0.0;
+        if (tap) {
+            pc_stats_skipped[player] = host_seconds();
+            pc_stats_at[player].how = PC_STAGE_SKIPPED;
+            return 2;
+        }
+        return 0;
+    }
+    if (!press[player].ready) {
+        return 0;
+    }
+    if (press[player].since <= 0.0) {
+        press[player].since = host_seconds();
+    }
+    if (host_seconds() - press[player].since < PC_STATS_TAP) {
+        return 0;
+    }
+    pc_stats_at[player].how |= PC_STAGE_FAST;
+    return 1;
+}
+
+/* the press that leaves a stats page; one right after the skip, as in a double press, does not count */
+static s32 pc_stats_go_on(s32 player) {
+    s32 click = pc_shop_click(player);
+    if (host_seconds() - pc_stats_skipped[player] < PC_SHOP_CLICK_WAIT) {
+        return 0;
+    }
+    return (PlayerControl[player].edges & 0x2000000) || click;
+}
+#endif
+
 s32 do_shop(void) {
     s32 done;
     s32 unused; // keeps done at 0xC(r1)
@@ -174,6 +428,11 @@ s32 do_shop(void) {
     s32 ret = 1;
     s32 aud = 0;
     s32 ok = SelectLoadDone();
+#ifdef PLATFORM_PC
+    PC_COLS(PC_COLS_SCREEN);
+    pc_menu_owns_mouse();   /* also while it loads: the click that chose Inventory in the menu, still held, was the bound
+                               attack button then, and closed the page as soon as it opened */
+#endif
 
     if (ok != 0 && shop_did_setup == 0) {
         shop_setup();
@@ -181,7 +440,12 @@ s32 do_shop(void) {
     WritePlayerInfo(-1);
     if (ok == 0) {
         TransitionBlitShow(0);
+        {
+#ifdef PLATFORM_PC
+    PC_COLS(0);
+#endif
         DrawGlowText(1.0f, 0x154, 0x104, sShopText);
+        }
         return 0;
     }
     if (skip_shop == 0) {
@@ -189,7 +453,28 @@ s32 do_shop(void) {
         if (paused != 0 || menu_on != 0) {
             ret = 0;
         } else {
-            for (i = 0, p = players; i < 4; i++, p++) {
+            for (i = 0, p = players; i < MAX_PLAYERS; i++, p++) {
+#ifdef PLATFORM_PC
+                if (net_remote(i)) {
+                    if (p->state == 1 || p->state == 5) {
+                        pc_shop_follow(i, p);
+                    } else {
+                        pc_shop_column_gone(i);
+                    }
+                    continue;
+                }
+                if (p->state == 0) {
+                    int pc_join_waiting(int port);
+                    pc_shop_column_gone(i);
+                    if (pc_join_waiting(i)) {
+                        static char who[MAX_PLAYERS][12];
+                        sprintf(who[i], "Player %d", (int)i + 1);
+                        DrawGlowText(0.6f, -shop_cx[i], 0x90, who[i]);
+                        DrawGlowText(0.45f, -shop_cx[i], 0xA8, "joins after");
+                        DrawGlowText(0.45f, -shop_cx[i], 0xB8, shop_from_menu == 2 ? "this page" : "the shop");
+                    }
+                }
+#endif
                 if (p->state == 1 || p->state == 5) {
                     done = FALSE;
                     LoadPlyrData(i, p->character, 0);
@@ -216,7 +501,11 @@ s32 do_shop(void) {
                     case 2:
                     case 3:
                         if (show_piles(i) == 0) {
+#ifdef PLATFORM_PC
+                            if (pc_stats_go_on(p->index)) {
+#else
                             if (PlayerControl[p->index].edges & 0x2000000) {
+#endif
                                 AudioCursorSelect();
                                 hide_piles(i);
                                 p->shop_x = 4;
@@ -271,7 +560,12 @@ s32 do_shop(void) {
                         break;
                     case 10:
                         draw_inventory_panel(i);
+#ifdef PLATFORM_PC
+                        pc_shop_click_hint(i);
+                        if (PlayerControl[i].edges & 0x2000000 || pc_shop_click(i)) {
+#else
                         if (PlayerControl[i].edges & 0x2000000) {
+#endif
                             AudioCursorSelect();
                             end_inventory_panel(i);
                             p->shop_x++;
@@ -309,6 +603,9 @@ s32 do_shop(void) {
     }
     if (LoadTowerDone() == 0) {
         if (ret != 0) {
+#ifdef PLATFORM_PC
+    PC_COLS(0);
+#endif
             DrawGlowText(1.0f, 0x154, 0x104, sShopText);
         }
         ret = 0;
@@ -317,6 +614,13 @@ s32 do_shop(void) {
         ret = 0;
     }
     if (ret != 0) {
+#ifdef PLATFORM_PC
+        for (i = 0; i < (s32)(sizeof shop_bg / sizeof shop_bg[0]); i++) {
+            if (skip_shop == 0 && net_remote(i)) {
+                pc_shop_column_gone(i);
+            }
+        }
+#endif
         ShopMusicEnd();
         if (shop_from_menu == 0) {
             ret = 2;
@@ -331,7 +635,11 @@ s32 do_shop(void) {
 
 s32 shop_show_final_stats(Player *pp)
 {
+#ifdef PLATFORM_PC /* the strings are reached as offsets from the start of .rodata (sShpGold); sShopText starts at +0x44 */
+    char *str = (char *)sShopText - 0x44;
+#else
     char *str = (char *)sShpGold;
+#endif
     s32 t;
     s32 left;
     s32 lx = shop_lx[pp->index] + 8;
@@ -351,6 +659,20 @@ s32 shop_show_final_stats(Player *pp)
     if (t < 0xF000) {
         pp->shop_sub += vb_elapsed;
     }
+#ifdef PLATFORM_PC
+    if (t < 0x14A && !net_remote(pp->index)) {
+        s32 hurry = pc_stats_hurry(pp->index);
+        if (hurry == 2) {
+            pp->shop_sub = t = 0x14A;
+        } else if (hurry == 1) {
+            pp->shop_sub += vb_elapsed * (PC_STATS_FAST - 1);
+        }
+    }
+    if (net_remote(pp->index)) {
+        pp->shop_sub = t = pc_stats_follow(pp->index, t, 0x5A);
+    }
+    pc_stats_tell(pp->index, pc_stats_lines(t, 0x5A), t >= 0x14A);
+#endif
     left = -center;
 
     y = 0x20;
@@ -418,12 +740,25 @@ s32 shop_show_final_stats(Player *pp)
     if (t >= 0x14A) {
         done = 1;
     }
+#ifdef PLATFORM_PC
+    if (net_remote(pp->index)) {
+        done = 0;   /* only their owner goes on */
+    }
+    pc_stats_word(pp->index, done, lx + 8, 0x118);
+#endif
     if (done) {
+#ifdef PLATFORM_PC
+        if (pc_stats_go_on(pp->index)) {
+#else
         if (PlayerControl[pp->index].edges & 0x02000000) {
+#endif
             AudioCursorSelect();
             pp->shop_sub = 0;
             return 1;
         }
+#ifdef PLATFORM_PC
+        pc_shop_click_hint(pp->index);
+#endif
         MBNewTempBlit(button_x_tex, lx + 8, 0x118, 0x10, 0x10);
         DrawGlowText(0.5f, lx + 0x20, 0x118, str + 0xB8);
     }
@@ -453,10 +788,21 @@ s32 shop_show_lv(Player *pp, s32 arg)
     f32 kScale;
     f32 d[4];
     char tbuf[32];
+#ifdef PLATFORM_PC
+    s32 first;
+    static u8 shown[MAX_PLAYERS];   /* every line is up: the page waits for "Continue" */
+    if (pp->shop_sub == 0) {
+        shown[pp->index] = 0;
+    }
+#endif
 
     kScale = 0.48f;
     exps = &pp->save_backup.atts[pp->character];
+#ifdef PLATFORM_PC
+    fmts = (char *)sShopText - 0x44;
+#else
     fmts = (char *)sShpGold;
+#endif
     lx = shop_lx[pp->index] + 8;
     rx = shop_lx[pp->index] + 88;
     xcol = shop_cx[pp->index];
@@ -483,6 +829,22 @@ s32 shop_show_lv(Player *pp, s32 arg)
     if (shop_sub < 0xF000) {
         pp->shop_sub += vb_elapsed;
     }
+#ifdef PLATFORM_PC
+    if (!shown[pp->index] && !net_remote(pp->index)) {
+        s32 hurry = pc_stats_hurry(pp->index);
+        if (hurry == 2) {
+            shop_sub = 90 + 5 * 60;   /* past the last line, however many there are */
+            pp->shop_sub = (pp->shop_sub & 0x10000) | shop_sub;
+        } else if (hurry == 1) {
+            pp->shop_sub += vb_elapsed * (PC_STATS_FAST - 1);
+        }
+    }
+    first = t1;
+    if (net_remote(pp->index)) {
+        shop_sub = pc_stats_follow(pp->index, shop_sub, first);
+        pp->shop_sub = (pp->shop_sub & 0x10000) | shop_sub;
+    }
+#endif
     sprintf(tbuf, fmts + 196, pp->level);
     if (anim != 0) {
         DrawGlowText(0.75f, -xcol, 32, tbuf);
@@ -583,14 +945,14 @@ s32 shop_show_lv(Player *pp, s32 arg)
     } else {
         exps = (PlayerSaveAttributes *)1;
     }
-    if ((s32)exps != 0 && shop_sub > t1 && shop_sub < t1 + 60) {
+    if ((sptr)exps != 0 && shop_sub > t1 && shop_sub < t1 + 60) {
         DrawGlowText(kScale, lx, 188, "Max");
         DrawGlowText(kScale, lx, 204, "Health");
     } else {
         DrawTextScaled(lx, 188, 6, 0xFFFFFF, kScale, "Max");
         DrawTextScaled(lx, 204, 6, 0xFFFFFF, kScale, "Health");
     }
-    if ((s32)exps != 0 && shop_sub > t1) {
+    if ((sptr)exps != 0 && shop_sub > t1) {
         sprintf(tbuf, "%d", (s32)player_max_health(pp));
         DrawGlowText(kScale, rx, 196, tbuf);
         pp->shop_sub |= 0x10000;
@@ -602,7 +964,7 @@ s32 shop_show_lv(Player *pp, s32 arg)
         sprintf(tbuf, "%d", health);
         DrawTextScaled(rx, 196, 6, 0xFFFFFF, kScale, tbuf);
     }
-    if ((s32)exps != 0) {
+    if ((sptr)exps != 0) {
         t1 += 60;
     }
     if (arg == 0) {
@@ -616,12 +978,27 @@ s32 shop_show_lv(Player *pp, s32 arg)
     if (shop_sub >= t1) {
         done = 1;
     }
+#ifdef PLATFORM_PC
+    shown[pp->index] = done;
+    pc_stats_tell(pp->index, pc_stats_lines(shop_sub, first), done);
+    if (net_remote(pp->index)) {
+        done = 0;   /* only their owner goes on */
+    }
+    pc_stats_word(pp->index, done, lx + 8, 280);
+#endif
     if (done != 0) {
+#ifdef PLATFORM_PC
+        if (pc_stats_go_on(pp->index)) {
+#else
         if (PlayerControl[pp->index].edges & 0x2000000) {
+#endif
             AudioCursorSelect();
             pp->shop_sub = 0;
             return 1;
         }
+#ifdef PLATFORM_PC
+        pc_shop_click_hint(pp->index);
+#endif
         MBNewTempBlit(button_x_tex, lx + 8, 280, 16, 16);
         DrawGlowText(0.5f, lx + 32, 280, fmts + 184);
     }
@@ -638,7 +1015,7 @@ s32 show_gold(s32 player) {
     s32 cury;
     s32 target;
     f32 f;
-    u32 blit;
+    uptr blit;
     s32 step;
     s32 res;
 
@@ -652,7 +1029,7 @@ s32 show_gold(s32 player) {
             break;
         }
     }
-    blit = (u32)shop_misc_blits[player][0];
+    blit = (uptr)shop_misc_blits[player][0];
     if (blit == 0) {
         return 1;
     }
@@ -687,12 +1064,47 @@ s32 show_gold(s32 player) {
 #define shop_misctab (*(ShopTables *)shop_misctab)
 typedef struct {
     ShopMisc parts[6];  /* shop_misctab */
-    s32 left_x[4];      /* shop_lx */
-    s32 center_x[4];    /* shop_cx */
-    s32 right_x[4];     /* shop_rx */
+    s32 left_x[MAX_PLAYERS];      /* shop_lx */
+    s32 center_x[MAX_PLAYERS];    /* shop_cx */
+    s32 right_x[MAX_PLAYERS];     /* shop_rx */
     char *labels[7];    /* pcol: colors, then Gold/Kills/Exp. */
     s32 label_y[4];     /* pile_ypos */
 } ShopTables;
+
+#ifdef PLATFORM_PC
+/* how far the piles of the page after a level count in this frame; full: how many of them another PC's hero has full, -1 not known */
+static u32 pc_pile_step(s32 player, u32 step, s32 *full) {
+    s32 i;
+    static u32 half[MAX_PLAYERS];   /* one and a half a tick; at 60 fps and more a tick alone lost its half, a third slower than the GameCube */
+    s32 counting = 0;
+    s32 hurry = 0;
+    for (i = 0; i < 3; i++) {
+        counting |= pile_cury[player][i] < pile_maxy[player][i];
+    }
+    if (counting && !net_remote(player)) {
+        hurry = pc_stats_hurry(player);
+    }
+    if (hurry == 1) {
+        step *= PC_STATS_FAST;
+    } else if (hurry == 2) {
+        for (i = 0; i < 3; i++) {
+            pile_cury[player][i] = pile_maxy[player][i];
+        }
+    }
+    if (net_remote(player)) {   /* as many piles full as their owner sees */
+        s32 at = net_shop_stage(player);
+        *full = at & PC_STAGE_DONE ? 3 : (at & 0xF) - 1;   /* -1: not known, it just counts */
+        for (i = 0; i < *full && i < 3; i++) {
+            pile_cury[player][i] = pile_maxy[player][i];
+        }
+        if (at & PC_STAGE_FAST) {
+            step *= PC_STATS_FAST;
+        }
+    }
+    half[player] = (half[player] & 1) + step;
+    return step + (half[player] >> 1);
+}
+#endif
 
 s32 show_piles(s32 player) {
     char tbuf[32];
@@ -706,11 +1118,16 @@ s32 show_piles(s32 player) {
     s32 hide;
     s32 max;
     s32 lx;
-    s32 obj;
+    sptr obj;
     s32 cury;
 
     step = vb_elapsed;
+#ifdef PLATFORM_PC
+    s32 full = -1;
+    step = pc_pile_step(player, step, &full);
+#else
     step += step >> 1;
+#endif
     cx = t->center_x[player];
     hide = 0;
     lx = t->left_x[player];
@@ -734,6 +1151,11 @@ s32 show_piles(s32 player) {
                 if (cury > max) {
                     cury = max;
                 }
+#ifdef PLATFORM_PC
+                if (full >= 0 && i >= full && cury >= max) {
+                    cury = max - 1;   /* waits for its owner's */
+                }
+#endif
                 hide = i + 1;
                 hilite = 1;
             } else {
@@ -755,10 +1177,19 @@ s32 show_piles(s32 player) {
     }
     {
         s32 n = t->label_y[3];
+#ifdef PLATFORM_PC
+        if (hide == 0 && !net_remote(player)) {
+            pc_shop_click_hint(player);
+#else
         if (hide == 0) {
+#endif
             DrawGlowText(0.5f, lx + 0x20, n, sShopContinue);
             MBNewTempBlit(button_x_tex, lx + 0x10, n - 3, 0x14, 0x14);
         }
+#ifdef PLATFORM_PC
+        pc_stats_tell(player, hide != 0 ? hide - 1 : 3, hide == 0);
+        pc_stats_word(player, hide == 0, lx + 0x10, n);
+#endif
     }
     DrawTextScaled(-cx, 8, 6, 0, 0.45f, "Stats");
     return hide;
@@ -934,19 +1365,22 @@ void shop_setup(void)
   }
   if (skip_shop == 0)
   {
-    for (i = 0; i < 4; i++)
+    for (i = 0; i < MAX_PLAYERS; i++)
     {
       s32 pclr = players[i].class_id;
-      sprintf(buf, "S1_PLYR%d", i + 1);
-      shop_bg[i][0] = (s32)MBOX_NewBlitSized(buf, shop_lx[i], 0, 0x80, -1);
-      sprintf(buf, "S2_PLYR%d", i + 1);
-      shop_bg[i][1] = (s32)MBOX_NewBlitSized(buf, shop_lx[i], 0x100, 0x80, -1);
+      sprintf(buf, "S1_PLYR%d", PLAYER_PIC(i));
+      shop_bg[i][0] = (sptr)MBOX_NewBlitSized(buf, shop_lx[i], 0, 0x80, -1);
+      sprintf(buf, "S2_PLYR%d", PLAYER_PIC(i));
+      shop_bg[i][1] = (sptr)MBOX_NewBlitSized(buf, shop_lx[i], 0x100, 0x80, -1);
       sprintf(buf, "S1_BORDER");
-      shop_bg[i][2] = (s32)MBOX_NewBlitSized(buf, shop_lx[i], 0, 0x80, -1);
+      shop_bg[i][2] = (sptr)MBOX_NewBlitSized(buf, shop_lx[i], 0, 0x80, -1);
       sprintf(buf, "S2_BORDER");
-      shop_bg[i][3] = (s32)MBOX_NewBlitSized(buf, shop_lx[i], 0x100, 0x80, -1);
-      sprintf(buf, "SHOP_TOP_%s", pcol[pclr]);
-      shop_bg[i][4] = (s32)MBOX_NewBlit(buf, shop_lx[i] + 0x20, 0);
+      shop_bg[i][3] = (sptr)MBOX_NewBlitSized(buf, shop_lx[i], 0x100, 0x80, -1);
+      sprintf(buf, "SHOP_TOP_%s", pcol[BASE_COLOR(pclr)]);
+      shop_bg[i][4] = (sptr)MBOX_NewBlit(buf, shop_lx[i] + 0x20, 0);
+#ifdef PLATFORM_PC
+      ((MBBlit *)shop_bg[i][4])->recolor = pclr;
+#endif
       if (players[i].state == 0)
       {
         MBBlitSetHide((MBBlit *)shop_bg[i][4], 1);
@@ -962,7 +1396,7 @@ void shop_setup(void)
       MBBlitSetColor4((MBBlit *)shop_bg[i][3], 0x80808080, 0x80808080, 0x80808080, 0x80808080);
     }
   }
-  for (i = 0, p = players; i < 4; i++, p++)
+  for (i = 0, p = players; i < MAX_PLAYERS; i++, p++)
   {
     p->shop_sub = (p->shop_x = (p->shop_y = 0));
     setup_player_display(i);
@@ -986,7 +1420,7 @@ void shop_setup(void)
         ShopItem *item;
         for (k = 0, part = shop_misctab; k < 6; k++, part++)
         {
-          shop_misc_blits[i][k] = (s32)MBOX_NewBlitSized(part->blit, shop_lx[i], part->yoff, -1, -1);
+          shop_misc_blits[i][k] = (sptr)MBOX_NewBlitSized(part->blit, shop_lx[i], part->yoff, -1, -1);
           MBBlitSetPos((MBBlit *)shop_misc_blits[i][k], part->xoff + shop_lx[i], part->yoff, part->zoff + 0xFA00);
           MBBlitSetHide((MBBlit *)shop_misc_blits[i][k], 1);
         }
@@ -1025,6 +1459,9 @@ void init_shop(s32 frommenu) {
     skip_shop = 0;
     shop_did_setup = 0;
     if (frommenu != 0) {
+#ifdef PLATFORM_PC
+        net_menu_screen();
+#endif
         TowerSetStartPos();
         PlayersRestoreHealth();
     }
@@ -1033,10 +1470,10 @@ void init_shop(s32 frommenu) {
         return;
     }
     p = players;
-    for (n = 0; n < 4; n++, p++) {
+    for (n = 0; n < MAX_PLAYERS; n++, p++) {
         if (p->state == 5 || p->state == 1) break;
     }
-    if (n == 4) skip_shop = 1;
+    if (n == MAX_PLAYERS) skip_shop = 1;
     skip_wave = 0;
     BGMusicStop();
     AudioStopAll();
@@ -1046,7 +1483,12 @@ void init_shop(s32 frommenu) {
     InitErrors(2, -1);
     ResetModels(-1, 0, -1);
     TransitionBlitShow(0);
-    for (i = 0; i < 4; i++) setup_player_display(i);
+#ifdef PLATFORM_PC
+    if (frommenu == 0 && skip_shop == 0) {
+        net_shop_open();
+    }
+#endif
+    for (i = 0; i < MAX_PLAYERS; i++) setup_player_display(i);
     SelectLoadStart();
     if (skip_shop != 0) TransitionBlitShow(0);
     AllocMBMem();
@@ -1128,6 +1570,306 @@ static inline void calculate_player_shopping_parametersCopy(s32 player) {
     }
 }
 
+#ifdef PLATFORM_PC
+/* The shop on PC, over this player's quarter of the screen: a click on an item chooses it (the list then slides
+   to centre it), a left click on the chosen item buys it (as A), a right click sells it, the wheel moves the
+   cursor. pc_shop_row holds where write_shop_menu drew each row this frame. */
+static s32 pc_shop_row[MAX_PLAYERS][0x40];
+static s32 pc_shop_rows_ok[MAX_PLAYERS];
+static s32 pc_shop_up, pc_shop_dn, pc_shop_buy, pc_shop_sell;
+static s32 pc_shop_anchor_item[MAX_PLAYERS] = { -1, -1, -1, -1, -1, -1, -1, -1 }, pc_shop_anchor_x[MAX_PLAYERS], pc_shop_anchor_y[MAX_PLAYERS];
+#define PC_SHOP_PROMPT_Y 0x108
+#define PC_SHOP_BUTTON 16
+#define PC_SHOP_LETTERS 0.42f
+#define PC_SHOP_GAP 5
+static s32 pc_shop_hint[MAX_PLAYERS][2][2];   /* where the Buy and the Sell prompt were drawn: left and right */
+
+/* Shop Descriptions: a small scroll that unrolls by the chosen item once the player has stayed on it (pc_shop_help) */
+#define PC_SHOP_TIP_WAIT 3.0f     /* seconds on the item, the list at rest */
+#define PC_SHOP_TIP_UNROLL 0.25f  /* seconds */
+static struct {
+    s32 item;
+    f32 time;
+    s32 top, bot;   /* where it is, all unrolled */
+} pc_shop_tip[MAX_PLAYERS];
+
+static f32 pc_shop_tip_open(s32 player) {   /* 0: not there, 1: unrolled */
+    f32 open = (pc_shop_tip[player].time - PC_SHOP_TIP_WAIT) / PC_SHOP_TIP_UNROLL;
+    if (!g_game.shop_help || pc_shop_tip[player].item != players[player].shop_y) {
+        return 0.0f;
+    }
+    return open < 0.0f ? 0.0f : open > 1.0f ? 1.0f : open;
+}
+
+static void pc_shop_mouse(s32 player, Player* p) {
+    const PcMouse* m;
+    s32 i, hit = -1, mine = player == pc_pad_keyboard_player(), prompts, on_buy, on_sell;
+    pc_menu_owns_mouse();
+    m = pc_mouse();
+    pc_shop_up = pc_shop_dn = pc_shop_buy = pc_shop_sell = 0;
+    if (mine) {   /* "Buy" and "Exit" the left button, "Sell" the right one, wherever the pointer is */
+        pc_menu_click_accepts(pc_mouse_hand());
+        pc_menu_click_sells(pc_mouse_hand() ? 2 : 0);
+    }
+    if (!m->inside || m->x < player * 128 || m->x >= player * 128 + 128) {
+        return;
+    }
+    prompts = m->y >= PC_SHOP_PROMPT_Y && m->y < PC_SHOP_PROMPT_Y + PC_SHOP_BUTTON;
+    on_buy = prompts && m->x >= pc_shop_hint[player][0][0] && m->x < pc_shop_hint[player][0][1];
+    on_sell = prompts && m->x >= pc_shop_hint[player][1][0] && m->x < pc_shop_hint[player][1][1];
+    if (prompts && (m->lclick || (m->rclick && on_sell))) {   /* the prompts can be clicked, as in the menus; "Sell" shows the right button */
+        pc_shop_buy = on_buy;
+        pc_shop_sell = on_sell;
+        return;
+    }
+    if (pc_shop_rows_ok[player] && m->y >= shop_topy - 0x18 && m->y < PC_SHOP_PROMPT_Y &&
+        !(pc_shop_tip_open(player) > 0.0f && m->y >= pc_shop_tip[player].top && m->y < pc_shop_tip[player].bot)) {
+        for (i = 0; i < ITEMTAB_NUM && i < 0x40; i++) {
+            s32 top = pc_shop_row[player][i];
+            s32 bot = i + 1 < ITEMTAB_NUM && i + 1 < 0x40 ? pc_shop_row[player][i + 1] : top + 0x28;
+            if (m->y >= top && m->y < bot) {
+                hit = skipitem_flag[player][i] ? -1 : i;
+                break;
+            }
+        }
+    }
+    pc_shop_up = m->wheel > 0;
+    pc_shop_dn = m->wheel < 0;
+    /* after a click chose an item the list slides it away from the pointer; until the pointer moves, clicks
+       still mean that item (so a second click buys it) */
+    if (pc_shop_anchor_item[player] == p->shop_y && abs(m->x - pc_shop_anchor_x[player]) <= 4 &&
+        abs(m->y - pc_shop_anchor_y[player]) <= 4) {
+        hit = p->shop_y;
+    } else {
+        pc_shop_anchor_item[player] = -1;
+    }
+    if (scroll_flag[player] || hit < 0 || !(m->lclick || m->rclick)) {
+        return; /* no clicks while the list is still sliding */
+    }
+    if (hit != p->shop_y) { /* the list centres the chosen item, so the first click only chooses it */
+        p->shop_y = hit;
+        AudioClick2(player, 0);
+        pc_shop_anchor_item[player] = hit;
+        pc_shop_anchor_x[player] = m->x;
+        pc_shop_anchor_y[player] = m->y;
+        return;
+    }
+    pc_shop_buy = m->lclick;
+    pc_shop_sell = m->rclick;
+}
+#endif
+
+#ifdef PLATFORM_PC
+/* what A and X do with the chosen item, along the foot of the scroll: only what would work. The pictures are those of
+   the player's own device (MBNewTempBlit) */
+static void pc_shop_prompts(s32 player) {
+    extern s32 button_x_tex, button_o_tex;
+    s32 chosen = players[player].shop_y, n = 0, i, x, w[2], wide = 0;
+    const char *text[2];
+    s32 tex[2];
+    s32 (*hint)[2] = pc_shop_hint[player];
+    hint[0][0] = hint[0][1] = hint[1][0] = hint[1][1] = 0;
+    if (chosen == 0 || player_can_buy_item(player, &shop_itemtab[chosen])) {
+        text[n] = chosen == 0 ? "Exit" : "Buy";
+        tex[n++] = button_x_tex;
+    }
+    if (chosen != 0 && (player_shop_state[player][chosen] & 4)) {
+        text[n] = "Sell";
+        tex[n++] = button_o_tex;
+    }
+    for (i = 0; i < n; i++) {
+        w[i] = PC_SHOP_BUTTON + 1 + FontStringWidth((char *)text[i], 6, PC_SHOP_LETTERS);
+        wide += w[i] + (i > 0 ? PC_SHOP_GAP : 0);
+    }
+    x = shop_cx[player] - wide / 2;
+    for (i = 0; i < n; i++) {
+        MBNewTempBlit(tex[i], x, PC_SHOP_PROMPT_Y, PC_SHOP_BUTTON, PC_SHOP_BUTTON);
+        DrawGlowText(PC_SHOP_LETTERS, x + PC_SHOP_BUTTON + 1, PC_SHOP_PROMPT_Y + 1, (char *)text[i]);
+        hint[tex[i] == button_o_tex][0] = x;
+        hint[tex[i] == button_o_tex][1] = x + w[i];
+        x += w[i] + PC_SHOP_GAP;
+    }
+}
+
+/* What the chosen item does, by the item's type in shop.wad. Effects are as the game's code has them (combat.c, pmotion.c,
+   enemy.c); seconds and uses are those do_shopping gives. The game has only names for them, no texts of its own. */
+static const struct {
+    const char *text;
+    s16 seconds, uses;
+} pc_shop_does[40] = {
+    [1] = {"Opens a locked door or chest"},
+    [3] = {"Magic that hurts enemies around you"},
+    [5] = {"Hit and throw harder, for good"},
+    [6] = {"Move faster, for good"},
+    [7] = {"Take less damage, for good"},
+    [8] = {"Stronger magic, for good"},
+    [9] = {"Enemy shots bounce off you", 30},
+    [10] = {"A phoenix at your side shoots fire", 45},
+    [11] = {"Throw your weapon faster", 30},
+    [12] = {"Throw three shots at once", 45},
+    [13] = {"A blow that hurts all enemies near you", 0, 3},
+    [14] = {"Shocks enemies that touch you", 15},
+    [15] = {"Burns enemies that touch you", 15},
+    [18] = {"Floor traps can't hurt you", 60},
+    [19] = {"Grow big and hit twice as hard", 30},
+    [20] = {"Adds fire to your attacks", 90},
+    [21] = {"Adds lightning to your attacks", 90},
+    [22] = {"Adds light to your attacks", 90},
+    [23] = {"Adds acid to your attacks", 90},
+    [24] = {"Bolts that fly through enemies", 0, 5},
+    [25] = {"Breathe fire at enemies in front", 0, 5},
+    [26] = {"Breathe lightning at enemies in front", 0, 5},
+    [27] = {"Breathe acid at enemies in front", 0, 5},
+    [30] = {"Enemies don't notice you", 15},
+    [31] = {"Nothing can hurt you", 30},
+    [32] = {"See what is inside chests", 120},
+    [33] = {"Poison gas can't hurt you", 15},
+    [35] = {"Touch Death to drain his health", 120},
+    [36] = {"Enemy blows hurt them, not you", 120},
+    [37] = {"Enemy blows hurt them and heal you", 120},
+    [38] = {"Enemies chase a decoy for 10 seconds"},
+};
+#define PC_SHOP_HELP_LINES 4
+#define PC_SHOP_HELP_STEP 10
+#define PC_SHOP_TIP_W 124         /* the game's own message scroll: 256 x 256, its rolled ends keep their shape */
+#define PC_SHOP_HELP_ROOM (PC_SHOP_TIP_W - 24)
+#define PC_SHOP_TIP_ROLL 13
+#define PC_SHOP_TIP_ENDS (2 * PC_SHOP_TIP_ROLL + 6)
+
+/* breaks `text` between words into lines no wider than the scroll; returns how many */
+static s32 pc_shop_wrap(char *text, f32 scale, char **line) {
+    s32 n = 0;
+    char *p = text, *gap;
+    while (*p != 0 && n < PC_SHOP_HELP_LINES + 1) {
+        line[n++] = p;
+        gap = NULL;
+        for (; *p != 0; p++) {
+            if (*p == ' ') {
+                s32 wide;
+                *p = 0;
+                wide = FontStringWidth(line[n - 1], 1, scale);
+                *p = ' ';
+                if (wide > PC_SHOP_HELP_ROOM && gap != NULL) {
+                    break;
+                }
+                gap = p;
+            }
+        }
+        if (*p == 0 && (gap == NULL || FontStringWidth(line[n - 1], 1, scale) <= PC_SHOP_HELP_ROOM)) {
+            break;
+        }
+        *gap = 0;
+        p = gap + 1;
+    }
+    return n;
+}
+
+/* one part of the scroll picture, t0 to t1 of its height, and its shadow */
+static void pc_shop_tip_part(s32 tex, s32 x, s32 y, s32 h, f32 t0, f32 t1, s32 shadow) {
+    MBBlit *b;
+    if (h <= 0) {
+        return;
+    }
+    b = MBNewTempBlit(tex, x + 2 * shadow, y + 3 * shadow, PC_SHOP_TIP_W, h);
+    MBBlitSetCrop(b, 0.0f, 1.0f, t0, t1);
+    b->prompt_player = PC_BLIT_UNDER_TEXT;
+    if (shadow) {
+        MBBlitSetColor(b, 0);
+        MBBlitSetAlpha(b, 0x70);
+    }
+}
+
+/* from `top`, `mid` of the part between its ends unrolled */
+static void pc_shop_tip_scroll(s32 player, s32 top, s32 mid) {
+    s32 tex = MBOX_FindTexture("Scroll_A", 0), x = shop_cx[player] - PC_SHOP_TIP_W / 2, shadow;
+    const f32 roll = (f32)PC_SHOP_TIP_ROLL / PC_SHOP_TIP_W;
+    for (shadow = 1; shadow >= 0; shadow--) {
+        pc_shop_tip_part(tex, x, top, PC_SHOP_TIP_ROLL, 0.0f, roll, shadow);
+        pc_shop_tip_part(tex, x, top + PC_SHOP_TIP_ROLL, mid, roll, roll + (f32)mid / PC_SHOP_TIP_W, shadow);
+        pc_shop_tip_part(tex, x, top + PC_SHOP_TIP_ROLL + mid, PC_SHOP_TIP_ROLL, 1.0f - roll, 1.0f, shadow);
+    }
+}
+
+static s32 pc_shop_row_height(s32 player, s32 i) {
+    ShopItem *item = &shop_itemtab[i];
+    s32 h = MBBlitGetTex((MBBlit *)shop_item_blits[player][i]) > 0 ? 0x20 : 0xC;
+    return item->desc[0] != 0 ? h + TextHeightMLines(6, item->desc, 0.5 * item->scale) : h;
+}
+
+static void pc_shop_help(s32 player) {
+    Player *p = &players[player];
+    ShopItem *item = &shop_itemtab[p->shop_y];
+    char text[80], how[32], *line[PC_SHOP_HELP_LINES + 1];
+    s32 i, n, room, y, row, end, mid, now;
+    f32 scale, open;
+    if (pc_shop_tip[player].item != p->shop_y || scroll_flag[player] || curfreeze[player] != 0) {
+        pc_shop_tip[player].item = p->shop_y;
+        pc_shop_tip[player].time = 0.0f;
+    } else if (pc_shop_tip[player].time < 100.0f) {
+        pc_shop_tip[player].time += SPF;
+    }
+    open = pc_shop_tip_open(player);
+    if (p->shop_y == 0 || open <= 0.0f) {
+        return;
+    }
+    how[0] = 0;
+    if (item->type == 17) {
+        sprintf(text, "Restores %d health", (int)item->amount);
+    } else if (item->type > 0 && item->type < 40 && pc_shop_does[item->type].text != NULL) {
+        strcpy(text, pc_shop_does[item->type].text);
+        if (pc_shop_does[item->type].uses > 0) {
+            sprintf(how, "%d uses", (int)pc_shop_does[item->type].uses);
+        } else if (pc_shop_does[item->type].seconds > 0) {   /* PlayerAddPowerup: longer for some heroes, half when there is some left */
+            f32 seconds = pc_shop_does[item->type].seconds * PlayerData[player]->powerup_time;
+            s32 slot = player_owns_powerupCopy2(player, item);
+            if (slot >= 0 && p->powerup[slot].timeleft > 0.0f) {
+                sprintf(how, "+%d seconds", (int)(0.5f * seconds + 0.5f));
+            } else {
+                sprintf(how, "%d seconds", (int)(seconds + 0.5f));
+            }
+        }
+    } else {
+        return;
+    }
+    room = how[0] != 0 ? PC_SHOP_HELP_LINES - 1 : PC_SHOP_HELP_LINES;
+    for (scale = 0.75f;; scale -= 0.05f) {
+        char copy[80];
+        strcpy(copy, text);
+        n = pc_shop_wrap(copy, scale, line);
+        if (n <= room || scale < 0.5f) {
+            break;
+        }
+    }
+    n = pc_shop_wrap(text, scale, line);
+    if (n > room) {
+        n = room;
+    }
+    mid = (n + (how[0] != 0)) * PC_SHOP_HELP_STEP + PC_SHOP_TIP_ENDS - 2 * PC_SHOP_TIP_ROLL;
+    row = pc_shop_row[player][p->shop_y];
+    end = row + pc_shop_row_height(player, p->shop_y) + 2;
+    now = mid * open;
+    if (end + mid + 2 * PC_SHOP_TIP_ROLL <= PC_SHOP_PROMPT_Y - 2) {   /* under the item's name, or over its picture and prices */
+        pc_shop_tip[player].top = y = end;
+        pc_shop_tip[player].bot = end + mid + 2 * PC_SHOP_TIP_ROLL;
+    } else {
+        pc_shop_tip[player].bot = row - 8;
+        pc_shop_tip[player].top = row - 8 - mid - 2 * PC_SHOP_TIP_ROLL;
+        y = row - 8 - now - 2 * PC_SHOP_TIP_ROLL;
+    }
+    pc_shop_tip_scroll(player, y, now);
+    if (open < 1.0f) {   /* the words are there once it is open */
+        return;
+    }
+    y += PC_SHOP_TIP_ROLL + 4;
+    for (i = 0; i < n; i++, y += PC_SHOP_HELP_STEP) {
+        DrawTextScaled(-shop_cx[player], y, 1, 0x160C03, scale, line[i]);
+    }
+    if (how[0] != 0) {
+        DrawTextScaled(-shop_cx[player], y, 1, 0x501800, scale, how);
+    }
+}
+#endif
+
 s32 do_shopping(s32 player) {
     s32 done = 0;
     s32 speed;
@@ -1151,10 +1893,17 @@ s32 do_shopping(s32 player) {
     if (curfreeze[player] != 0) {
         speed = curfreeze[player];
     }
+#ifdef PLATFORM_PC
+    pc_shop_mouse(player, p);
+#endif
     cursor_y[player] = p->shop_y - top_y[player];
 
     do {
+#ifdef PLATFORM_PC
+        if (new_down(player) || pc_shop_dn) {
+#else
         if (new_down(player)) {
+#endif
             if (!played) {
                 AudioClick2(player, 0);
                 played = 1;
@@ -1169,7 +1918,11 @@ s32 do_shopping(s32 player) {
                 top_y[player] = 0;
             }
         }
+#ifdef PLATFORM_PC
+        if (new_up(player) || pc_shop_up) {
+#else
         if (new_up(player)) {
+#endif
             if (!played) {
                 AudioClick2(player, 1);
                 played = 1;
@@ -1195,6 +1948,10 @@ s32 do_shopping(s32 player) {
     if (curfreeze[player] == 0) {
         buy = new_ctrl(0x02000000, player);
         sell = new_ctrl(0x01000000, player);
+#ifdef PLATFORM_PC
+        buy = buy || pc_shop_buy;
+        sell = sell || pc_shop_sell;
+#endif
     } else {
         buy = 0;
         sell = 0;
@@ -1433,6 +2190,12 @@ s32 do_shopping(s32 player) {
         speed = -1;
     }
     curfreeze[player] = write_shop_menu(player, speed);
+#ifdef PLATFORM_PC
+    if (!done) {
+        pc_shop_prompts(player);
+        pc_shop_help(player);
+    }
+#endif
     DrawTextScaled(-shop_cx[player], 8, 6, 0, 0.45f, "Shop");
     return done;
 }
@@ -1441,8 +2204,8 @@ s32 do_shopping(s32 player) {
 
 
 
-static inline void SetTextAlpha(s32 text, u32 alpha) {
-    if ((u32)text != 0) {
+static inline void SetTextAlpha(sptr text, u32 alpha) {
+    if ((uptr)text != 0) {
         MBFontMsgSetAlpha((MBTextMsg *)text, alpha);
     }
 }
@@ -1451,7 +2214,7 @@ static inline void draw_item_price(s32 selected, s32 x, s32 y, s32 color, char *
     if (selected) {
         DrawGlowText(0.5f, x, y, str);
     } else {
-        SetTextAlpha((s32)DrawTextScaled(x, y, 6, color, 0.5f, str), alpha);
+        SetTextAlpha((sptr)DrawTextScaled(x, y, 6, color, 0.5f, str), alpha);
     }
 }
 
@@ -1505,7 +2268,7 @@ s32 write_shop_menu(s32 player, s32 speed) {
 
     for (i = 0; i < ITEMTAB_NUM; i++) {
         s32 target = shopitem_ypos[player][i];
-        s32 obj = (s32)shop_item_blits[player][i];
+        sptr obj = (sptr)shop_item_blits[player][i];
         ShopItem *sp = &shop_itemtab[i];
         s32 color;
         s32 glow;
@@ -1544,6 +2307,12 @@ s32 write_shop_menu(s32 player, s32 speed) {
             }
             MBBlitSetY((MBBlit *)obj, y);
         }
+#ifdef PLATFORM_PC
+        if (i < 0x40) {
+            pc_shop_row[player][i] = y;
+            pc_shop_rows_ok[player] = 1;
+        }
+#endif
 
         if (y < shop_topy - shop_dim_dy) {
             alpha = 0x100;
@@ -1559,13 +2328,13 @@ s32 write_shop_menu(s32 player, s32 speed) {
             if (skipitem_flag[player][i] == 0) {
                 show_up = 1;
             }
-        } else if (y > shop_boty + shop_dim_dy) {
+        } else if (y > SHOP_FADE_Y + shop_dim_dy) {
             alpha = 0x100;
             if (skipitem_flag[player][i] == 0) {
                 show_down = 1;
             }
-        } else if (y > shop_boty) {
-            s32 a = (y - shop_boty) * 0x1FE / shop_dim_dy;
+        } else if (y > SHOP_FADE_Y) {
+            s32 a = (y - SHOP_FADE_Y) * 0x1FE / shop_dim_dy;
             alpha = a;
             if (a > 0xFF) {
                 alpha = 0xFF;
@@ -1576,6 +2345,13 @@ s32 write_shop_menu(s32 player, s32 speed) {
         } else {
             alpha = 0;
         }
+#ifdef PLATFORM_PC
+        if (!glow && pc_shop_tip_open(player) > 0.0f && y < pc_shop_tip[player].bot &&
+            y + pc_shop_row_height(player, i) > pc_shop_tip[player].top) {   /* the scroll lies over it: its words would show through */
+            s32 under = 0x100 * pc_shop_tip_open(player);
+            alpha = under > alpha ? under : alpha;
+        }
+#endif
 
         if (alpha >= 0x100) {
             MBBlitSetHide((MBBlit *)obj, 1);
@@ -1628,7 +2404,11 @@ s32 write_shop_menu(s32 player, s32 speed) {
         MBNewTempBlit(MBOX_FindTexture("MORE_UP", 0), shop_cx[player] - 0x20, shop_topy - 0x28, -1, -1);
     }
     if (show_down) {
+#ifdef PLATFORM_PC
+        MBNewTempBlit(MBOX_FindTexture("MORE_DOWN", 0), shop_cx[player] - 0x20, 0x118, -1, -1);
+#else
         MBNewTempBlit(MBOX_FindTexture("MORE_DOWN", 0), shop_cx[player] - 0x20, shop_boty + 0x38, -1, -1);
+#endif
     }
     if (speed > 0 && scrolling) {
         return speed;
@@ -1675,7 +2455,7 @@ void calc_shop_ypos(s32 player) {
 
 
 typedef struct WAD {
-    s32 base;
+    sptr base;
     u32 TOCentries;
     void *TOC;
 } WAD;
@@ -1687,6 +2467,9 @@ typedef union ShopSwap32 {
 } ShopSwap32;
 
 static inline u32 swap32(u32 v) {
+#ifdef PLATFORM_PC /* the files are little-endian (PS2 tools), as the PC is: nothing to swap */
+    return v;
+#endif
     u32 out;
     u8 *src = (u8 *)&v;
     u8 *dst = (u8 *)&out;
@@ -1746,22 +2529,22 @@ s32 player_can_buy_item(s32 player, ShopItem *item) {
         }
         break;
     case 5:
-        if (p->att_fight >= 999.0) {
+        if (p->att_fight >= PC_STAT_MOST(RW_FIGHT)) {
             return 0;
         }
         break;
     case 6:
-        if (p->att_speed >= 999.0) {
+        if (p->att_speed >= PC_STAT_MOST(RW_SPEED)) {
             return 0;
         }
         break;
     case 7:
-        if (p->att_armor >= 999.0) {
+        if (p->att_armor >= PC_STAT_MOST(RW_ARMOR)) {
             return 0;
         }
         break;
     case 8:
-        if (p->att_magic >= 999.0) {
+        if (p->att_magic >= PC_STAT_MOST(RW_MAGIC)) {
             return 0;
         }
         break;

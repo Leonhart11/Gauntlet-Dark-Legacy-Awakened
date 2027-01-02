@@ -7,7 +7,15 @@
  * same slots here (bodies: enemy/critter, Item, nearest-player and
  * world-object damage; the level-intro start action player.c calls). */
 #include "common.h"
+#ifdef PLATFORM_PC
+#include "types.h"
+extern s32 pc_mouse_aimed[MAX_PLAYERS];
+extern f32 pc_mouse_world_yaw[MAX_PLAYERS];
+#endif
 #include "code/game/pmotion.h"
+#ifdef PLATFORM_PC
+#include "../../../port/host/coop.h"
+#endif
 #include "code/game/items.h"
 #include "code/game/worldcol.h"
 #include "code/mb/ml_error.h"
@@ -40,10 +48,20 @@
 #include "code/game/gamedefs.h"
 #include "code/game/controls.h"
 #include "code/game/player.h"
+
+#ifndef offsetof
+#define offsetof(type, memb) ((u32) & ((type*)0)->memb)
+#endif
 #include "code/game/critter.h"
 #include "game/mbobject.h"
 #include "code/game/enemy.h"
 #include "code/game/sfx.h"
+#ifdef PLATFORM_PC
+#include "../../../port/host/party.h"
+#include "../../../port/host/net_game.h"
+#include "../../../port/host/trials.h"
+#include "../../../port/host/rewards.h"
+#endif
 #include "game/libc.h"
 
 /* Collision scratch, .bss 0x80282850 (0x60 bytes, player_floor_col at +0x18);
@@ -60,8 +78,11 @@ static f32 startxz[4][2] = {
 };
 /* Per-player slot offsets: get_player_pos places player n next to player i at
  * (0.5 + col_radius) * (slot[n] - slot[i]), rotated by StartTransmitter's yaw. */
-static f32 new_offset_start[4][2] = {
+static f32 new_offset_start[MAX_PLAYERS][2] = {
     { 0.0f, 0.0f }, { 0.0f, 2.0f }, { -2.0f, 2.0f }, { -2.0f, 0.0f },
+#ifdef PLATFORM_PC
+    { 2.0f, 0.0f }, { 2.0f, 2.0f }, { 0.0f, -2.0f }, { -2.0f, -2.0f },
+#endif
 };
 /* The 16 candidate offsets get_player_pos tries around a partner and around the
  * level's default start. */
@@ -99,6 +120,9 @@ static inline f32 fabsf_param(f32 x) {
 
 s32 try_location(Player *pp, Player* new_plyr, f32* tpos, f32* altpos,
                  s32* foundalt, s32 floor);
+#ifdef PLATFORM_PC
+static s32 pc_off_screen;   /* try_location: a place the camera does not show is good too */
+#endif
 static inline s32 test_location(f32 *pos, f32 radius) {
     f32 y = FloorPos(pos, 1, WldBtm, radius);
 
@@ -111,6 +135,142 @@ static inline s32 test_location(f32 *pos, f32 radius) {
     pos[1] = y;
     return 1;
 }
+
+#ifdef PLATFORM_PC
+/* online: hero num stands beside `at`, where hero `other` of another PC is (or will be); on `at` itself when there is no room */
+void pc_place_beside(int num, int other, const f32* at) {
+    Player* p = &players[num];
+    f32 rad = 0.5 + p->col_radius;
+    f32 from[3], to[3], pos[3];
+    s32 i;
+    from[0] = at[0];
+    from[1] = at[1] + p->anchor_fwd[1];
+    from[2] = at[2];
+    for (i = -1; i < 16; i++) {
+        s32 k = (num * 2 + i) & 15;
+        pos[0] = at[0] + rad * (i < 0 ? new_offset_start[num][0] - new_offset_start[other][0] : new_offset[k][0]);
+        pos[1] = at[1];
+        pos[2] = at[2] + rad * (i < 0 ? new_offset_start[num][1] - new_offset_start[other][1] : new_offset[k][1]);
+        if (!test_location(pos, 0.5 * rad)) {
+            continue;
+        }
+        to[0] = pos[0];
+        to[1] = pos[1] + p->anchor_fwd[1];
+        to[2] = pos[2];
+        if (PlayerWallCollide(from, to, NULL, 1.0f) == NULL) {
+            break;
+        }
+    }
+    if (i == 16) {
+        pos[0] = at[0];
+        pos[1] = at[1];
+        pos[2] = at[2];
+    }
+    p->pos[0] = pos[0];
+    p->pos[1] = pos[1];
+    p->pos[2] = pos[2];
+    p->floor_base = pos[1];
+}
+#endif
+
+#ifdef PLATFORM_PC
+/* spectate.c: as get_player_pos places a hero who joins, but beside this one, in view or not, and no enemy is struck down for it */
+int pc_place_with(int num, int with) {
+    Player *p = &players[num], *other = &players[with];
+    f32 at[3], tpos[3], altpos[3], rad = 0.5 + other->col_radius;
+    s32 foundalt = -1, k, ok = 0, first = RandInt(16);
+    at[0] = other->pos[0];
+    at[1] = other->pos[1];
+    at[2] = other->pos[2];
+    other->floor_wobj = FloorCollide(at, &player_floor_col, 1, 1, 0.5f, 4.0f, (-10.0f));
+    other->floor_surf = player_floor_col.wobj != NULL ? player_floor_col.wobj->flags : 0;
+    other->floor_base = player_floor_col.mat[3][1];
+    CopyMat3(other->mat, p->mat);
+    p->angles[0] = other->angles[0];
+    p->angles[1] = other->angles[1];
+    p->angles[2] = other->angles[2];
+    p->move_yaw = p->angles[1];
+    pc_off_screen = 1;
+    for (k = 0; k < 16 && !ok; k++) {
+        tpos[0] = other->effectpos[0] + rad * new_offset[(first + k) & 15][0];
+        tpos[1] = other->effectpos[1];
+        tpos[2] = other->effectpos[2] + rad * new_offset[(first + k) & 15][1];
+        ok = try_location(other, p, tpos, altpos, &foundalt, 1) != 0;   /* sets p->pos */
+    }
+    pc_off_screen = 0;
+    if (!ok) {
+        return 0;
+    }
+    MBNodeSetParent(p->node, other->node->parent);
+    p->floor_wobj = other->floor_wobj;
+    p->floor_base = p->pos[1];
+    return 1;
+}
+
+/* coop.c: a revived hero stands where they fell, or as near to it as there is room; 0: no floor there any more, and the hero
+ * stays where activate_player has put them (beside a teammate) */
+extern void* PlayerRootNode;   /* player.c */
+int pc_place_fallen(int num, const f32* at) {
+    Player* p = &players[num];
+    f32 rad = 0.5 + p->col_radius;
+    f32 from[3], to[3], pos[3], best[3], colp[3];
+    s32 i, found = 0;
+    from[0] = at[0];
+    from[1] = at[1] + p->anchor_fwd[1];
+    from[2] = at[2];
+    for (i = -1; i < 16; i++) {
+        pos[0] = at[0] + (i < 0 ? 0.0f : rad * new_offset[i][0]);
+        pos[1] = at[1];
+        pos[2] = at[2] + (i < 0 ? 0.0f : rad * new_offset[i][1]);
+        if (!test_location(pos, 0.5 * p->col_radius)) {
+            continue;
+        }
+        to[0] = pos[0];
+        to[1] = pos[1] + p->anchor_fwd[1];
+        to[2] = pos[2];
+        if (i >= 0 && PlayerWallCollide(from, to, NULL, 1.0f) != NULL) {
+            continue;
+        }
+        if (!found) {   /* good enough when somebody stands on every place */
+            found = 1;
+            best[0] = pos[0];
+            best[1] = pos[1];
+            best[2] = pos[2];
+        }
+        if (PlayerCollidePlayers(p, to, to, colp, 1, p->col_radius, p->col_height) < 0 &&
+            PlayerCollideEnemies(p, to, to, colp, p->col_radius, p->col_height) < 0) {
+            best[0] = pos[0];
+            best[1] = pos[1];
+            best[2] = pos[2];
+            break;
+        }
+    }
+    if (!found) {
+        return 0;
+    }
+    MBNodeSetParent(p->node, PlayerRootNode);   /* not on the teammate's lift */
+    p->floor_wobj = NULL;
+    p->pos[0] = p->prev_pos[0] = best[0];
+    p->pos[1] = p->prev_pos[1] = best[1];
+    p->pos[2] = p->prev_pos[2] = best[2];
+    p->floor_base = best[1];
+    UpdatePlayerWorldMat(p, 1);
+    return 1;
+}
+
+/* 0x1000: a part of the level that moves, now or at times */
+int pc_on_firm_ground(int num) {
+    f32 at[3];
+    worldcol below;
+    worldobj* w;
+    at[0] = players[num].pos[0];
+    at[1] = players[num].pos[1];
+    at[2] = players[num].pos[2];
+    memset(&below, 0, sizeof below);
+    w = FloorCollide(at, &below, 1, 1, 0.5f, 2.0f, -2.0f);
+    return w != NULL && !((w->flags | (w->parent != NULL ? w->parent->flags : 0)) & 0x1000);
+}
+#endif
 
 /* Place player playerIdx (state 1 or 4). In MG_ROUND_START or during the level
  * intro, first next to the first earlier active player without hud_flags 0x20,
@@ -155,10 +315,10 @@ void get_player_pos(s32 num, s32 start_mode) {
         return;
     }
     GetObjWorldMat((OBJGRP*)p->mat, p->anchor_fwd, p->anchor_pos);
-    rand4 = RandInt(4);
+    rand4 = RandInt(MAX_PLAYERS);
 
     if (game_mode == MG_ROUND_START || start_of_stage != 0) {
-        for (i = 0; i < 4; i++) {
+        for (i = 0; i < MAX_PLAYERS; i++) {
             if (i >= num) {
                 break;
             }
@@ -172,7 +332,7 @@ void get_player_pos(s32 num, s32 start_mode) {
         if (start_mode == 1) {
             found = -2;
         }
-        if (i != num && i < 4) {
+        if (i != num && i < MAX_PLAYERS) {
             Player* o = &players[i];
             o->floor_base = o->pos[1];
             CopyMat4(o->mat, p->mat);
@@ -203,8 +363,8 @@ void get_player_pos(s32 num, s32 start_mode) {
 
     if (found == -1) {
         plist = players;
-        for (n = 0; n < 4; n++) {
-            i = (rand4 + n) % 4;
+        for (n = 0; n < MAX_PLAYERS; n++) {
+            i = (rand4 + n) % MAX_PLAYERS;
             if (i == num) {
                 continue;
             }
@@ -295,6 +455,37 @@ void get_player_pos(s32 num, s32 start_mode) {
             tpos[1] = PlayerStartPos[1];
             tpos[2] = PlayerStartPos[2];
             halfR = 0.5 * rad;
+#ifdef PLATFORM_PC
+            if (num != 0 && net_on()) {
+                /* the first hero of another PC, before the others are seen here: the place beside the start that this
+                 * slot has when all play on one PC, so that nobody stands inside somebody else */
+                f32 from[3], to[3];
+                offset[0] = rad * new_offset_start[num][0];
+                offset[1] = rad * new_offset_start[num][1];
+                tpos[0] += offset[0] * cos(ang) + offset[1] * sin(ang);
+                tpos[2] += -offset[0] * sin(ang) + offset[1] * cos(ang);
+                ok = test_location(tpos, halfR);
+                if (ok != 0) {
+                    from[0] = PlayerStartPos[0];
+                    from[1] = PlayerStartPos[1] + p->anchor_fwd[1];
+                    from[2] = PlayerStartPos[2];
+                    to[0] = tpos[0];
+                    to[1] = tpos[1] + p->anchor_fwd[1];
+                    to[2] = tpos[2];
+                    if (PlayerWallCollide(from, to, NULL, 1.0f) != NULL) {
+                        ok = 0;
+                    }
+                }
+                if (ok == 0) {
+                    tpos[0] = PlayerStartPos[0];
+                    tpos[1] = PlayerStartPos[1];
+                    tpos[2] = PlayerStartPos[2];
+                }
+            } else {
+                ok = 0;
+            }
+            if (ok == 0)
+#endif
             ok = test_location(tpos, halfR);
             i = 0;
             do {
@@ -351,7 +542,7 @@ static inline s32 PlayerMotion_SfxIndex(Player* p) {
     s32 sfx;
 
     if (other != NULL) {
-        sfx = *(s16*)(((u8 *)PlayerData[other->index]) + 0x20);
+        sfx = *(s16*)(((u8 *)PlayerData[other->index]) + offsetof(plyr_data, combohit));
     } else {
         sfx = -1;
     }
@@ -412,6 +603,9 @@ s32 try_location(Player *pp, Player *new_plyr, f32 *tpos, f32 *altpos, s32 *foun
     new_plyr->pos[1] = tpos[1];
     new_plyr->pos[2] = tpos[2];
     UpdateObjOffsets((OBJGRP*)new_plyr->mat, new_plyr->anchor_fwd, new_plyr->anchor_pos);
+#ifdef PLATFORM_PC
+    if (!pc_off_screen)
+#endif
     if (game_mode != 0x400C && LockCamReq == 0 && BossCameraMode == 0) {
         get_screen_pos(0, &x, &y, new_plyr->col_pos);
         if (x < (f32)(LLIM + 0x1E) || x > (f32)(RLIM - 0x1E) ||
@@ -573,17 +767,287 @@ static inline void UpdatePlayerShadow(Player *pp, f32 (*pmat)[4]) {
     }
 }
 
+#ifdef PLATFORM_PC
+/* A lever on a wall is reached only by the step into that wall. At 30 frames a second a step is long enough; at a higher
+ * frame rate the wall stopped the hero just short of the lever. So the switches are felt for as far as a 30 fps step goes. */
+static void pc_touch_switches(Player *pp, f32 *ppos, f32 *dpos, f32 rad, f32 hht) {
+    f32 to[3];
+    f32 longer;
+    s32 i;
+
+    if (SPF <= 0.0f || SPF >= 1.0f / 30.0f || (dpos[0] == 0.0f && dpos[2] == 0.0f)) {
+        return;
+    }
+    longer = 1.0f / 30.0f / SPF;
+    to[0] = ppos[0] + dpos[0] * longer;
+    to[1] = ppos[1] + dpos[1];
+    to[2] = ppos[2] + dpos[2] * longer;
+    StartItemGrid(to, rad);
+    while ((i = NextGridItem()) >= 0) {
+        if (Items[i].info->type == 5 && ItemCollSub(&Items[i], ppos, to, NULL, rad, hht) >= 0.0f) {
+            PlayerItemCollision(pp, &Items[i]);
+        }
+    }
+}
+/* The shots of the bird or dragon at the hero's shoulder, and of the Phoenix. The original starts them 3 to 6 units up and 1 to
+ * 2 to the side, but flies them along the line from the hero's own middle to the target, so they passed over low enemies until
+ * more than 20 units away. They now go from where they start to what the hero aims at, with a little lead for one that walks.
+ * Speed, damage and lifetime are the original's. */
+#define PET_SPEED 35.0f     /* StartFamiliarFireBall's, below */
+#define PET_RANGE 30.0f     /* PlayerGetTarget's */
+
+/* how far along the hero's line of fire (level, length 1) `pos` is, or -1 when the line passes it by more than `reach` */
+static f32 pc_pet_along(const f32 *hero, const f32 *line, const f32 *pos, f32 reach) {
+    f32 dx = pos[0] - hero[0];
+    f32 dz = pos[2] - hero[2];
+    f32 along = dx * line[0] + dz * line[2];
+
+    return along > 0.0f && fabsf_(dx * line[2] - dz * line[0]) <= reach ? along : -1.0f;
+}
+
+static s32 pc_pet_can_hit(const Enemy *e) {
+    return (e->state == 1 || e->state == 6) && e->type != E_IT;
+}
+
+/* `shot`: where it goes, for StartFamiliarFireBall; left alone when the hero aims at nothing */
+static void pc_pet_aim(Player *pp, const f32 *from, const f32 *herodir, const f32 *attdir, f32 attdist, s32 target,
+                       const Item *item, f32 weight, f32 *shot) {
+    const f32 *hero = pp->effectpos;
+    const Enemy *e = NULL;
+    f32 line[3], to[3], vel[3] = {0.0f, 0.0f, 0.0f};
+    f32 dx, dz, len, slope, level, t;
+    s32 i;
+
+    len = __builtin_sqrtf(herodir[0] * herodir[0] + herodir[2] * herodir[2]);
+    if (len < 0.01f) {
+        return;
+    }
+    line[0] = herodir[0] / len;
+    line[1] = 0.0f;
+    line[2] = herodir[2] / len;
+
+    if (pc_mouse_aimed[pp->index & 7] && pc_boss_aim_spot(pp->index & 7) != NULL) {   /* the part of a boss the pointer is on */
+        const f32 *at = pc_boss_aim_spot(pp->index & 7);
+        to[0] = at[0];
+        to[1] = at[1];
+        to[2] = at[2];
+    } else if (target >= 0x10000) {    /* a boss, golem or the like: attdir goes to the part that is aimed at */
+        len = __builtin_sqrtf(attdir[0] * attdir[0] + attdir[2] * attdir[2]);
+        if (attdist > 200.0f || attdir[0] * line[0] + attdir[2] * line[2] < 0.98f * len) {
+            return;
+        }
+        len = attdist > 0.0f ? attdist + 1.0f : 1.0f;    /* attdist is to its outside */
+        to[0] = hero[0] + attdir[0] * len;
+        to[1] = hero[1] + attdir[1] * len;
+        to[2] = hero[2] + attdir[2] * len;
+    } else {
+        if (target >= 0 && target < ENEMY_SLOTS && pc_pet_can_hit(&enemies[target]) &&
+            pc_pet_along(hero, line, enemies[target].objgrp.coll_pos, enemies[target].rad + 1.0f) >= 0.0f) {
+            e = &enemies[target];
+        } else if (target < 0 && item != NULL &&
+                   pc_pet_along(hero, line, item->objgrp.coll_pos, item->info->info.radius + 1.0f) >= 0.0f) {
+            to[0] = item->objgrp.coll_pos[0];
+            to[1] = item->objgrp.coll_pos[1];
+            to[2] = item->objgrp.coll_pos[2];
+        } else {    /* aimed by hand, past the nearest enemy: the first one in the line of fire */
+            f32 best = PET_RANGE;
+
+            for (i = 0; i < ENEMY_SLOTS; i++) {
+                const Enemy *o = &enemies[i];
+                f32 along;
+
+                if (!pc_pet_can_hit(o) || o->type == E_DEATH || fabsf_(o->objgrp.coll_pos[1] - hero[1]) > 10.0f) {
+                    continue;
+                }
+                along = pc_pet_along(hero, line, o->objgrp.coll_pos, o->rad + 1.0f);
+                if (along >= 0.0f && along < best) {
+                    best = along;
+                    e = o;
+                }
+            }
+            if (e == NULL) {
+                return;
+            }
+        }
+        if (e != NULL) {
+            to[0] = e->objgrp.coll_pos[0];
+            to[1] = e->objgrp.coll_pos[1];
+            to[2] = e->objgrp.coll_pos[2];
+            if (e->state == 1 && StopTime == 0 && !net_enemy_vel(e - enemies, vel) && SPF > 0.001f) {
+                vel[0] = e->trans[0] / SPF;    /* trans: its last step */
+                vel[2] = e->trans[2] / SPF;
+            }
+            len = __builtin_sqrtf(vel[0] * vel[0] + vel[2] * vel[2]);
+            if (len > 12.0f) {    /* knocked away, not walking */
+                vel[0] = vel[2] = 0.0f;
+            }
+        }
+    }
+
+    dx = to[0] - from[0];
+    dz = to[2] - from[2];
+    t = __builtin_sqrtf(dx * dx + dz * dz) / PET_SPEED;
+    dx += vel[0] * t;
+    dz += vel[2] * t;
+    len = __builtin_sqrtf(dx * dx + dz * dz);
+    if (len < 0.5f) {
+        return;
+    }
+    slope = (to[1] - from[1]) / len;
+    level = 1.0f / __builtin_sqrtf(1.0f + slope * slope);    /* a steep shot is no faster than a level one */
+    t = len / (PET_SPEED * level);
+    shot[0] = dx / len * level;
+    shot[1] = slope * level + 0.5f * weight * t / PET_SPEED;
+    shot[2] = dz / len * level;
+}
+#endif
+
 /* Per-frame player update, called from do_players: reads the pad
  * (GetPlayerDMotion), collides the move against enemies, players, walls,
  * floor and items, handles transporters and exits, knockback and attack
  * targets, runs the quest_state and act_bits effect triggers, and calls
  * DoPlayerAction. Its three switch jump tables follow new_offset in .data. */
+#ifdef PLATFORM_PC
+/* ---- Wide Swings (coop.h): a close strong attack hits everybody in front ---- */
+#define PC_SWING_MOST 48
+static struct {
+    s32 n;
+    struct { s32 enemy; Item *item; f32 at[3]; } hit[PC_SWING_MOST];   /* enemy as in PlayerGetTarget, -1: a generator */
+} pc_swing;
+
+static void pc_swing_add(s32 enemy, Item *item, f32 *at) {
+    if (pc_swing.n < PC_SWING_MOST) {
+        pc_swing.hit[pc_swing.n].enemy = enemy;
+        pc_swing.hit[pc_swing.n].item = item;
+        pc_swing.hit[pc_swing.n].at[0] = at[0];
+        pc_swing.hit[pc_swing.n].at[1] = at[1];
+        pc_swing.hit[pc_swing.n].at[2] = at[2];
+        pc_swing.n++;
+    }
+}
+
+/* is it within reach and in front? As closest_enemy and closest_generator, but by its body and not its middle: the hero turns to one
+ * enemy, and another who stands shoulder to shoulder with it has their middle 60 degrees to the side. Never more than 80 degrees */
+static s32 pc_swing_reaches(f32 *from, f32 *facedir, f32 *at, f32 rad, f32 high, f32 reach, f32 maxdp) {
+    f32 d[4], dist, flat, side, wide;
+    d[0] = at[0] - from[0];
+    d[1] = at[1] - from[1];
+    d[2] = at[2] - from[2];
+    if (d[1] > high || d[1] < -high) {
+        return 0;
+    }
+    flat = d[0] * d[0] + d[2] * d[2];
+    side = atan2(d[0] * facedir[2] - d[2] * facedir[0], d[0] * facedir[0] + d[2] * facedir[2]);
+    wide = acosf(maxdp) + (flat > rad * rad ? atan2(rad, sqrtf(flat - rad * rad)) : 1.5708f);
+    if (wide > 1.396f) {
+        wide = 1.396f;
+    }
+    dist = NormalVector(d) - rad;
+    return dist < reach && side <= wide && side >= -wide;
+}
+
+/* whom the swing reaches, before any of them is hit. Of a boss with several parts only the nearest: a hit on one counts for all.
+ * Barrels and chests are not looked for: they break only as the attack's own target */
+static void pc_swing_look(Player *pp, f32 *from, f32 *facedir, f32 reach) {
+    f32 maxdp = GamePrefs.difficulty >= 1 ? 0.707f : 0.5f;
+    s32 i;
+    pc_swing.n = 0;
+    StartEnemyGrid(from, reach + 10.0f);
+    while ((i = NextGridEnemy()) >= 0) {
+        Enemy *e = &enemies[i];
+        if ((e->state != 1 && e->state != 6) || e->health <= 0.0f || e->type == E_IT ||
+            (e->type == E_DEATH && ((s32)pp->stat_armor & 0x80000) == 0)) {
+            continue;
+        }
+        if (pc_swing_reaches(from, facedir, e->objgrp.coll_pos, e->rad, 10.0f, reach, maxdp)) {
+            pc_swing_add(i, NULL, e->objgrp.coll_pos);
+        }
+    }
+    for (i = 0; i < NumCritterInsts; i++) {
+        Critter *c = &CritterInsts[i], *part, *best = NULL;
+        f32 dir[4], dist, least = reach;
+        if (c->state < 2 || c->parent != NULL || c->hdr == NULL) {
+            continue;
+        }
+        for (part = c; part != NULL; part = part->child) {
+            dist = CritterGetTargetSub(part, from, facedir, maxdp, 30.0f, dir);
+            if (dist < least) {
+                least = dist;
+                best = part;
+            }
+        }
+        if (best != NULL) {
+            pc_swing_add(best->index | 0x10000, NULL, best->coll_pos);
+        }
+    }
+    StartItemGrid(from, reach + 10.0f);
+    while ((i = NextGridItem()) >= 0) {
+        Item *ip = &Items[i];
+        if (ip->active == -1 || (ip->active & 0x8100) || !(ip->active & 0x4000) || ip->armor == -1 || ip->minoff != 0 || ip->info->type != 3) {
+            continue;
+        }
+        if (pc_swing_reaches(from, facedir, ip->objgrp.coll_pos, ip->info->info.radius < 5.0f ? ip->info->info.radius : 5.0f,
+                             2.0f * ip->info->info.height, reach, maxdp)) {
+            pc_swing_add(-1, ip, ip->objgrp.coll_pos);
+        }
+    }
+}
+
+static Critter *pc_swing_root(s32 enemy) {
+    Critter *c = &CritterInsts[enemy & 0xFFFF];
+    return c->parent != NULL ? c->parent : c;
+}
+
+/* all of them but the attack's own target, which had its hit. Returns whether somebody of some size was hit */
+static s32 pc_swing_hit(Player *pp, f32 *ppos, s32 enemy, Item *item, f32 damage, s32 flags) {
+    s32 i, big = 0;
+    for (i = 0; i < pc_swing.n; i++) {
+        s32 who = pc_swing.hit[i].enemy;
+        f32 *at = pc_swing.hit[i].at, dir[4], to[4];
+        if (who < 0 ? pc_swing.hit[i].item == item : who == enemy) {
+            continue;
+        }
+        if (who >= 0x10000 && enemy >= 0x10000 && pc_swing_root(who) == pc_swing_root(enemy)) {
+            continue;
+        }
+        if (FastWallCollide(ppos, at, NULL, 0) != 0) {
+            continue;
+        }
+        dir[0] = at[0] - ppos[0];
+        dir[1] = at[1] - ppos[1];
+        dir[2] = at[2] - ppos[2];
+        NormalVector(dir);
+        if (pp->collision_item != NULL && pp->collision_item->info->type == 7) {   /* a closed door, as in PlayerGetTarget */
+            to[0] = dir[0] * (2.0f * pp->col_radius) + ppos[0];
+            to[1] = dir[1] * (2.0f * pp->col_radius) + ppos[1];
+            to[2] = dir[2] * (2.0f * pp->col_radius) + ppos[2];
+            if (ItemCollSub(pp->collision_item, ppos, to, NULL, pp->col_radius, pp->col_height) >= 0.0) {
+                continue;
+            }
+        }
+        if (who < 0) {
+            PlayerDamageItem(pp, pc_swing.hit[i].item, damage, flags);
+            continue;
+        }
+        to[0] = ppos[0] + dir[0] * (2.0f + pp->col_radius);
+        to[1] = ppos[1] + dir[1] * (2.0f + pp->col_radius);
+        to[2] = ppos[2] + dir[2] * (2.0f + pp->col_radius);
+        if (PlayerDamageEnemy(pp, who, flags, to, 1, damage, 0.0f) >= 0 && (who >= 0x10000 || enemies[who].hht > 2.0f)) {
+            big = 1;
+        }
+    }
+    return big;
+}
+#endif
+
 void PlayerMotion(Player* pp) {
     /* The call passes the collision height as a fifth argument (f2) that
      * DoTransporter never reads. Adding that parameter to the definition moves
      * DoTransporter's pos local 4 bytes up its frame, so the call goes through
      * this unprototyped declaration. */
+#ifndef PLATFORM_PC /* on the PC the real prototype (pmotion.h) is used: an unprototyped call would pass floats as doubles */
     extern s32 DoTransporter();
+#endif
     PLAYERCONTROL* pctl = &PlayerControl[pp->index];
     s32 index;
     OBJGRP *motion;
@@ -637,14 +1101,22 @@ void PlayerMotion(Player* pp) {
     anim = pp->action;
     /* pp + 0x14 is pp->mat (Xbox OBJGRP); spelled as a field here or in the
      * three CreateYPRMatrix/MulVecMat4 calls below, registers change. */
-    motion = (OBJGRP *)((u8*)pp + 0x14);
+    motion = (OBJGRP *)((u8*)pp + offsetof(Player, mat));
     if (CheckMat4(pp->mat) == 0) {
         FatalErrorC("Bad Player Matrix", 0x800000);
         get_player_pos(index, 0);
     }
 
     pp->hud_flags &= ~1;
+#ifdef PLATFORM_PC
+    {   /* the camera this hero is seen by (Party Cameras) */
+        const f32 *cammat = party_camera(index, MboxWinPtr->worldcammat.mat);
+        camyaw = (f32)(atan2_inline(cammat[8], cammat[10]) + 3.141592654);
+        net_puppet_camera(index, &camyaw);   /* online: the one on the hero's own PC */
+    }
+#else
     camyaw = (f32)(atan2_inline(MboxWinPtr->worldcammat.mat[8], MboxWinPtr->worldcammat.mat[10]) + 3.141592654);
+#endif
     dmotion = GetPlayerDMotion(pp, camyaw);
     if (dmotion == 15) {
         directionKind = 1;
@@ -661,6 +1133,14 @@ void PlayerMotion(Player* pp) {
             &PlayerControl[pp->grab_partner->index];
         joymag = otherCtl->joymag;
         stickAngle = otherCtl->joyang;
+#ifdef PLATFORM_PC
+        {   /* online: the rider steers by the picture on their own PC */
+            f32 ridercam = camyaw;
+            if (net_puppet_camera(pp->grab_partner->index, &ridercam)) {
+                stickAngle = PlayerMotion_WrapAngle(stickAngle + ridercam - camyaw);
+            }
+        }
+#endif
     } else if (pp->action == 8) {
         if ((f64)pctl->joymag < 0.25) {
             stickAngle = pp->move_yaw - camyaw;
@@ -687,6 +1167,11 @@ void PlayerMotion(Player* pp) {
         moveang = faceang;
     } else if ((f64)pctl->firemag > 0.0) {
         faceang = pctl->fireang + camyaw;
+#ifdef PLATFORM_PC
+        if (pc_mouse_aimed[pp->index & 7]) {
+            faceang = pc_mouse_world_yaw[pp->index & 7];   /* straight at the pointer */
+        }
+#endif
         stickAngle += camyaw;
         moveang = PlayerMotion_WrapAngle(stickAngle);
     } else if ((dmotion >= 2 && dmotion <= 6) ||
@@ -726,7 +1211,12 @@ void PlayerMotion(Player* pp) {
         dpos[1] = pp->vel[1] * SPF;
         dpos[2] = pp->vel[2] * SPF;
         if (dpos[0] * dpos[0] + dpos[1] * dpos[1] +
-                dpos[2] * dpos[2] >= 0.0025000000000000005) {
+                dpos[2] * dpos[2] >=
+#ifdef PLATFORM_PC
+            0.0025f * pc_frames30 * pc_frames30) {   /* a push of 1.5 a second stops the hero's own steps against it */
+#else
+            0.0025000000000000005) {
+#endif
             angle = atan2(dpos[0], dpos[2]) - moveang; angle = PlayerMotion_WrapAngle(angle);
             if ((f64)angle < (-2.0943951026666667) ||
                 (f64)angle > 2.0943951026666667) {
@@ -816,6 +1306,9 @@ void PlayerMotion(Player* pp) {
         npos[2] = ppos[2] + dpos[2];
         pp->special_collision_item = 0;
         newfloor = 0;
+#ifdef PLATFORM_PC
+        pc_touch_switches(pp, ppos, dpos, prad, phheight);
+#endif
         itemcol = PlayerCollideItems(
             pp, ppos, npos, npos, 0, &titem, prad, phheight);
         if (itemcol != 0) {
@@ -847,6 +1340,9 @@ void PlayerMotion(Player* pp) {
         npos[2] = ppos[2] + dpos[2];
         {
             s32 otherIndex =
+#ifdef PLATFORM_PC
+                !g_coop.hero_collision ? -1 :
+#endif
                 PlayerCollidePlayers(pp, ppos, npos, npos, 0, prad, phheight);
             if (otherIndex >= 0 && anim == 137 &&
                 pp->grab_partner == &players[otherIndex] &&
@@ -862,9 +1358,18 @@ void PlayerMotion(Player* pp) {
                         op->light_vel[1] = 0.0f;
                         op->light_vel[2] = 0.0f;
                     }
+#ifdef PLATFORM_PC
+                    {   /* the pusher's step, as long as in a GameCube frame */
+                        f32 whole = pc_frames30 > 0.01f ? 1.0f / pc_frames30 : 0.0f;
+                        op->light_vel[0] += dpos[0] * whole;
+                        op->light_vel[1] += dpos[1] * whole;
+                        op->light_vel[2] += dpos[2] * whole;
+                    }
+#else
                     op->light_vel[0] = dpos[0] + op->light_vel[0];
                     op->light_vel[1] = dpos[1] + op->light_vel[1];
                     op->light_vel[2] = dpos[2] + op->light_vel[2];
+#endif
                     op->hud_flags = (s16)(op->hud_flags | 4);
                 }
                 dpos[0] = npos[0] - ppos[0];
@@ -872,7 +1377,11 @@ void PlayerMotion(Player* pp) {
                 if (anim == 137) {
                     hitKind = 1;
                 }
+#ifdef PLATFORM_PC
+                if (pp->is_it > 60 && !trials_need_death()) {   /* else trials.c passes it on */
+#else
                 if (pp->is_it > 60) {
+#endif
                     It = otherIndex;
                     players[otherIndex].is_it = 1;
                     pp->is_it = 0;
@@ -922,7 +1431,7 @@ void PlayerMotion(Player* pp) {
         if ((floorResult >= 1) ||
             (floorResult >= 0 && (pp->floor_wobj == NULL ||
              (((worldobj *)pp->floor_wobj)->flags & 0x1000) == 0)) ||
-            (floorResult == -2 && ((u32)pp->floor_wobj == 0 ||
+            (floorResult == -2 && ((uptr)pp->floor_wobj == 0 ||
              (pp->damagetype & 0x8000) != 0))) {
             f32 rise = pp->floor_base - motion->worldmat[3][1];
             if ((f64)rise < (-16.0) * SPF) {
@@ -937,7 +1446,11 @@ void PlayerMotion(Player* pp) {
         if ((pp->pdamagetype & 0x8000) == 0) {
             s32 cameraArg = hitwall != 0 ? 0 : 1;
             s32 camLimit;
+#ifdef PLATFORM_PC
+            pp->camera_limit = net_remote(index) ? 0 : CameraLimitPlayerDpos(index, dpos, cameraArg);
+#else
             pp->camera_limit = CameraLimitPlayerDpos(index, dpos, cameraArg);
+#endif
             camLimit = pp->camera_limit;
             if (!(camLimit < 5 || camLimit > 5) && anim == 137) {
                 hitKind = 1;
@@ -1006,7 +1519,11 @@ void PlayerMotion(Player* pp) {
             }
         }
 
+#ifdef PLATFORM_PC
+        transporter = net_remote(index) ? 0 : DoTransporter(pp, ppos, dpos, prad);
+#else
         transporter = DoTransporter(pp, ppos, dpos, prad, phheight);
+#endif
         DoExit(pp);
         if (newfloor == 0 && transporter != 1) {
             s32 otherIndex;
@@ -1022,7 +1539,11 @@ void PlayerMotion(Player* pp) {
                 npos[1] = ppos[1] + dpos[1];
                 npos[2] = ppos[2] + dpos[2];
             }
-            otherIndex = PlayerCollidePlayers(
+            otherIndex =
+#ifdef PLATFORM_PC
+                !g_coop.hero_collision ? -1 :
+#endif
+                PlayerCollidePlayers(
                 pp, ppos, npos, hit, 1, (f32)(0.9 * prad), phheight);
             if (otherIndex >= 0) {
                 if (transporter != 0) {
@@ -1144,9 +1665,18 @@ void PlayerMotion(Player* pp) {
             targetAngle = faceang;
 
             kbyaw = faceang;
+#ifdef PLATFORM_PC
+            {   /* being pushed back wears off by time, so it goes as far at every frame rate */
+                f32 keep = 1.0f - 0.333f * (vb_elapsed_f < 2.0f ? vb_elapsed_f * 0.5f : 1.0f);
+                pp->vel[0] *= keep;
+                pp->vel[1] *= keep;
+                pp->vel[2] *= keep;
+            }
+#else
             pp->vel[0] = (f32)(0.667 * pp->vel[0]);
             pp->vel[1] = (f32)(0.667 * pp->vel[1]);
             pp->vel[2] = (f32)(0.667 * pp->vel[2]);
+#endif
             knockback = PlayerKnockback(pp, &kbyaw, pang);
 
             if (knockback < 300) {
@@ -1226,6 +1756,11 @@ void PlayerMotion(Player* pp) {
                 tgtitem = pp->collision_item;
                 attdist = PlayerGetTarget(pp, npos, facedir, attdir,
                                                  &enemyidx, &tgtitem);
+#ifdef PLATFORM_PC
+                if (pc_mouse_aimed[index & 7]) {
+                    pc_boss_swing(pp, npos, attdir, &attdist, &enemyidx, 0);   /* critter.c */
+                }
+#endif
                 if (enemyidx >= 0x10000) {
                     critterIndex = enemyidx & 0xFFFF;
                     enemy = NULL;
@@ -1264,7 +1799,7 @@ void PlayerMotion(Player* pp) {
                     }
                 } else if (tgtitem != NULL) {
                     pp->coll_flags |= 0x20;
-                    if ((f64)*(f32*)(*(u8**)tgtitem + 0x10) <= 3.5 &&
+                    if ((f64)*(f32*)(*(u8**)tgtitem + offsetof(iteminfo, info.height)) <= 3.5 &&
                         (f64)attdist < 2.0 + prad) {
                         pp->coll_flags |= 2;
                     }
@@ -1275,6 +1810,15 @@ void PlayerMotion(Player* pp) {
                 }
 
                 closeTarget = pp->coll_flags & 2;
+#ifdef PLATFORM_PC
+                /* aiming with the mouse while walking: the twin-stick moves only throw, so with an enemy as near as a
+                   walking hero would swing at (coll_flags below), swing */
+                if (pc_mouse_aimed[index & 7] && dmotion >= 17 && dmotion <= 20 && attdist < 3.0f + prad &&
+                    (enemyidx >= 0 || tgtitem != NULL)) {
+                    dmotion = (pctl->levels & 0x400) ? 16 : 15;
+                    movingBias = 1.0f;
+                }
+#endif
                 if ((pp->shield_flags & 0x80000) != 0 && enemy != NULL &&
                     (s32)enemy->type == 30 &&
                     (f64)fabsf_(pp->melee_yaw) < 1.570796327) {
@@ -1385,6 +1929,9 @@ void PlayerMotion(Player* pp) {
                         } else {
                             pp->power_target =
                                 (f32)(pp->power_target +
+#ifdef PLATFORM_PC
+                                      rewards_turbo(index) *
+#endif
                                       2.0 * SPF);
                         }
                     }
@@ -2056,7 +2603,7 @@ void PlayerMotion(Player* pp) {
 
             pp->move_yaw = faceang;
             pp->angles[1] = faceang;
-            CreateYPRMatrix((f32*)((u8*)pp + 0x14),
+            CreateYPRMatrix((f32*)((u8*)pp + offsetof(Player, mat)),
                             pp->angles);
             pp->hud_flags |= 1;
         } else if ((pp->hud_flags & 0x20) != 0) {
@@ -2115,8 +2662,8 @@ void PlayerMotion(Player* pp) {
                         s32 object = MBOX_FindObject_Sub(
                             "POJOBODY1_HE#1", powerup_model,
                             powerup_model, 1);
-                        s32* found;
-                        if ((found = (s32 *)AtreeFindMbidxNode(pp->special_anim.root,
+                        sptr* found;
+                        if ((found = (sptr *)AtreeFindMbidxNode(pp->special_anim.root,
                                                         object)) != NULL) {
                             SfxSetParent(effect, (void*)*found);
                         }
@@ -2149,13 +2696,13 @@ void PlayerMotion(Player* pp) {
                                      PlayerData[pp->index]->fam_proj_offset[1];
                     localVector[2] = pp->node->scale[2] *
                                      PlayerData[pp->index]->fam_proj_offset[2];
-                    MulVecMat4(localVector, hit, (f32*)((u8*)pp + 0x14));
+                    MulVecMat4(localVector, hit, (f32*)((u8*)pp + offsetof(Player, mat)));
                     localVector[0] = attdir[0];
                     localVector[1] = attdir[1];
                     localVector[2] = attdir[2];
 
                     if (BossType >= 0) {
-                        adjusted = GetAttackDir(pp, facedir, localVector, attdist, 0.03f, pp->atts_damagetype, enemyidx, (u32)tgtitem);
+                        adjusted = GetAttackDir(pp, facedir, localVector, attdist, 0.03f, pp->atts_damagetype, enemyidx, (uptr)tgtitem);
                         projectileHeight = 0.0f;
                         missileVelocity[0] = localVector[0] * adjusted;
                         missileVelocity[1] = localVector[1] * adjusted;
@@ -2164,7 +2711,7 @@ void PlayerMotion(Player* pp) {
                                       0.02f, projectileHeight,
                                       projectileHeight);
                     } else {
-                        adjusted = GetAttackDir(pp, facedir, localVector, attdist, 0.03f, pp->atts_damagetype, enemyidx, (u32)tgtitem);
+                        adjusted = GetAttackDir(pp, facedir, localVector, attdist, 0.03f, pp->atts_damagetype, enemyidx, (uptr)tgtitem);
                         projectileHeight = 10.0f;
                         missileVelocity[0] = localVector[0] * adjusted;
                         missileVelocity[1] = localVector[1] * adjusted;
@@ -2173,9 +2720,12 @@ void PlayerMotion(Player* pp) {
                                       0.02f, projectileHeight,
                                       (-0.5f));
                     }
+#ifdef PLATFORM_PC
+                    pc_pet_aim(pp, hit, localVector, attdir, attdist, enemyidx, tgtitem, projectileHeight, missileVelocity);
+#endif
 
                     if ((pp->flags & 0x80) != 0) {
-                        StartFamiliarFireBall(4, index, hit, missileVelocity,
+                        StartFamiliarFireBall(MAX_PLAYERS, index, hit, missileVelocity,
                                     35.0f, 10.0f,
                                     projectileHeight);
                     } else {
@@ -2199,6 +2749,12 @@ void PlayerMotion(Player* pp) {
                     f32 hitRange;
                     s32 critterIndex;
                     Enemy* enemy;
+#ifdef PLATFORM_PC
+                    s32 wide = (pp->act_bits & PC_STRONG_SWING) != 0;
+                    s32 swung = 0;   /* the attack's own target was in reach */
+                    const f32 *bosspart = NULL;   /* the part of a boss aimed at */
+                    f32 npos0[3];   /* where the reach to it is measured from */
+#endif
 
                     if (pp->collision_item == NULL && !pctl->joymag) {
                         hit[0] = (f32)(facedir[0] *
@@ -2216,6 +2772,14 @@ void PlayerMotion(Player* pp) {
 
                     attdist = PlayerGetTarget(
                         pp, npos, facedir, attdir, &enemyidx, &tgtitem);
+#ifdef PLATFORM_PC
+                    if (pc_mouse_aimed[index & 7]) {
+                        npos0[0] = npos[0];
+                        npos0[1] = npos[1];
+                        npos0[2] = npos[2];
+                        bosspart = pc_boss_swing(pp, npos, attdir, &attdist, &enemyidx, 1);   /* critter.c */
+                    }
+#endif
                     if (enemyidx >= 0x10000) {
                         critterIndex = enemyidx & 0xFFFF;
                         enemy = NULL;
@@ -2226,6 +2790,11 @@ void PlayerMotion(Player* pp) {
                         critterIndex = -1;
                         enemy = NULL;
                     }
+#ifdef PLATFORM_PC
+                    if (wide) {
+                        pc_swing_look(pp, npos, facedir, (f32)(2.0 + prad));
+                    }
+#endif
 
                     if ((pp->act_bits & 0xF0) != 0) {
                         damage *= 3.0;
@@ -2234,7 +2803,11 @@ void PlayerMotion(Player* pp) {
                         damageFlags |= 0x20;
                     } else if ((pp->act_bits & 4) != 0) {
                         damageFlags |= 0x10;
+#ifdef PLATFORM_PC
+                        damage *= wide ? 2.5 : 2.0;
+#else
                         damage *= 2.0;
+#endif
                     } else if ((pp->act_bits & 8) != 0 &&
                                enemy != NULL &&
                                (f64)enemy->hht <= 2.0) {
@@ -2261,6 +2834,14 @@ void PlayerMotion(Player* pp) {
                                 hit[0] = critter->coll_pos[0];
                                 hit[1] = critter->coll_pos[1];
                                 hit[2] = critter->coll_pos[2];
+#ifdef PLATFORM_PC
+                                if (bosspart != NULL) {   /* to its near side: its middle may be inside a wall the boss stands behind */
+                                    f32 near = attdist > 0.0f ? attdist : 0.0f;
+                                    hit[0] = npos0[0] + attdir[0] * near;
+                                    hit[1] = npos0[1] + attdir[1] * near;
+                                    hit[2] = npos0[2] + attdir[2] * near;
+                                }
+#endif
                             } else {
                                 hit[0] = enemy->objgrp.coll_pos[0];
                                 hit[1] = enemy->objgrp.coll_pos[1];
@@ -2276,6 +2857,9 @@ void PlayerMotion(Player* pp) {
                                     pp->fall_frames +=
                                         damaged != 0 ? 3 : 1;
                                     pp->fall_time = Time;
+#ifdef PLATFORM_PC
+                                    swung = 1;
+#endif
                                 }
                             }
                         } else if (tgtitem != NULL) {
@@ -2287,6 +2871,13 @@ void PlayerMotion(Player* pp) {
                                                            damage);
                         }
                     }
+#ifdef PLATFORM_PC
+                    if (wide && pc_swing_hit(pp, ppos, attdist < hitRange ? enemyidx : -1,
+                                             attdist < hitRange && enemyidx < 0 ? tgtitem : NULL, damage, damageFlags) && !swung) {
+                        pp->fall_frames += 3;
+                        pp->fall_time = Time;
+                    }
+#endif
                 }
 
                 if ((pp->act_bits & 1) != 0) {
@@ -2296,6 +2887,9 @@ void PlayerMotion(Player* pp) {
                     }
                 }
                 pp->act_bits = pp->act_bits & ~0xFFU;
+#ifdef PLATFORM_PC
+                pp->act_bits &= ~PC_STRONG_SWING;
+#endif
             }
 
             /* PlayerMotion+0x3B80: act_bits & 0xFF00 (PlayerStartMissile). */
@@ -2340,9 +2934,18 @@ void PlayerMotion(Player* pp) {
                 }
 
                 {
-                    f32 adjusted = GetAttackDir(pp, facedir, attdir, attdist, missileDamage, missileFlags, enemyidx, (u32)tgtitem);
+                    f32 adjusted = GetAttackDir(pp, facedir, attdir, attdist, missileDamage, missileFlags, enemyidx, (uptr)tgtitem);
+#ifdef PLATFORM_PC
+                    pc_throw_target = enemyidx < 0x10000 ? enemyidx : -1;   /* combat.c */
+#endif
+#ifdef PLATFORM_PC
+                    pc_boss_throwing = 1;
+#endif
                     PlayerStartMissile(pp, attdir, missileFlags,
                                        missileMode, adjusted, missileScale);
+#ifdef PLATFORM_PC
+                    pc_boss_throwing = 0;
+#endif
                 }
                 if ((pp->flags & 0x8000) != 0) {
                     AudioGauntletL(index);
@@ -2401,6 +3004,9 @@ void PlayerMotion(Player* pp) {
                 f32 deltaYaw;
                 f32 turnStep;
 
+#ifdef PLATFORM_PC
+                net_puppet_move(index, motion->worldmat[3], dpos);   /* online: to where the hero's own PC has it */
+#endif
                 pp->prev_pos[0] = motion->worldmat[3][0];
                 pp->prev_pos[1] = motion->worldmat[3][1];
                 pp->prev_pos[2] = motion->worldmat[3][2];
@@ -2428,6 +3034,11 @@ void PlayerMotion(Player* pp) {
                 } else {
                     turnStep = (f32)(15.70796327 * SPF *
                                      pp->turn_mul);
+#ifdef PLATFORM_PC
+                    if (pc_mouse_aimed[pp->index & 7]) {
+                        turnStep = 7.0f; /* aiming with the mouse turns at once, so the first shot goes to the pointer */
+                    }
+#endif
                     {
                         f64 d = faceang - pang;
                         if (d > 3.141592654) {
@@ -2456,8 +3067,13 @@ void PlayerMotion(Player* pp) {
                         pp->hud_flags |= 1;
                     }
                 }
+#ifdef PLATFORM_PC
+                if (net_puppet_yaw(index, &pang)) {
+                    pp->move_yaw = newYaw = pang;
+                }
+#endif
                 pp->angles[1] = newYaw;
-                CreateYPRMatrix((f32*)((u8*)pp + 0x14), pp->angles);
+                CreateYPRMatrix((f32*)((u8*)pp + offsetof(Player, mat)), pp->angles);
 
                 {
                     UpdatePlayerShadow(pp, motion->worldmat);
@@ -2505,6 +3121,9 @@ void PlayerMotion(Player* pp) {
             }
             stickAngle = pp->atree.animinfo.frame;
 
+#ifdef PLATFORM_PC
+            net_combo_partner(pp);
+#endif
             switch (pp->action) {
             case 88:
             case 89:
@@ -2665,39 +3284,44 @@ player_motion_grab_done:
 
                 switch (pp->action) {
                 case 60:
-                    sfx1 = *(s16*)(((u8 *)PlayerData[index]) + 18);
+                    sfx1 = *(s16*)(((u8 *)PlayerData[index]) + offsetof(plyr_data, turboA360));
                     break;
                 case 35:
-                    sfx1 = *(s16*)(((u8 *)PlayerData[index]) + 12);
+                    sfx1 = *(s16*)(((u8 *)PlayerData[index]) + offsetof(plyr_data, turboAclose));
                     break;
                 case 37:
-                    sfx1 = *(s16*)(((u8 *)PlayerData[index]) + 16);
+                    sfx1 = *(s16*)(((u8 *)PlayerData[index]) + offsetof(plyr_data, turboAstep));
                     break;
                 case 99:
-                    sfx1 = *(s16*)(((u8 *)PlayerData[index]) + 20);
+                    sfx1 = *(s16*)(((u8 *)PlayerData[index]) + offsetof(plyr_data, turboAthrow));
                     break;
                 case 84:
-                    sfx1 = *(s16*)(((u8 *)PlayerData[index]) + 14);
+                    sfx1 = *(s16*)(((u8 *)PlayerData[index]) + offsetof(plyr_data, turboAlow));
                     break;
                 case 86:
-                    sfx1 = *(s16*)(((u8 *)PlayerData[index]) + 22);
+                    sfx1 = *(s16*)(((u8 *)PlayerData[index]) + offsetof(plyr_data, turboB));
                     break;
                 case 87:
-                    sfx1 = *(s16*)(((u8 *)PlayerData[index]) + 24);
-                    sfx2 = *(s16*)(((u8 *)PlayerData[index]) + 26);
+                    sfx1 = *(s16*)(((u8 *)PlayerData[index]) + offsetof(plyr_data, turboC1));
+                    sfx2 = *(s16*)(((u8 *)PlayerData[index]) + offsetof(plyr_data, turboC2));
                     break;
                 case 88:
-                    sfx1 = *(s16*)(((u8 *)PlayerData[index]) + 28);
+                    sfx1 = *(s16*)(((u8 *)PlayerData[index]) + offsetof(plyr_data, combo1));
                     comboMode = 1;
                     break;
                 case 90:
-                    sfx1 = *(s16*)(((u8 *)PlayerData[index]) + 30);
+                    sfx1 = *(s16*)(((u8 *)PlayerData[index]) + offsetof(plyr_data, combo2));
                     break;
                 case 123:
-                    sfx1 = *(s16*)(((u8 *)PlayerData[index]) + 34);
+                    sfx1 = *(s16*)(((u8 *)PlayerData[index]) + offsetof(plyr_data, victory));
                     break;
                 }
 
+#ifdef PLATFORM_PC
+                if (comboMode == 1 && pp->grab_partner == NULL) {
+                    comboMode = 0;   /* online: they could not be taken here */
+                }
+#endif
                 if (comboMode == 1) {
                     if (stickAngle >= 0.0f && pp->combo_cd < 0.0f) {
                         if (pp->char_type == 4 || pp->char_type == 7) {
@@ -2745,7 +3369,7 @@ static inline f32 fabs_inline(f32 x) {
     return x;
 }
 
-f32 GetAttackDir(Player *pp, f32 *targetDir, f32 *dir, f32 unused, f32 scale, u32 flags, s32 item, u32 target) {
+f32 GetAttackDir(Player *pp, f32 *targetDir, f32 *dir, f32 unused, f32 scale, u32 flags, s32 item, uptr target) {
     f32 dot;
     f32 len;
     f32 y;
@@ -3010,7 +3634,7 @@ void PlayerDamagePlayer(Player *pp, f32 *facedir, s32 dmgtype, f32 amt) {
 
     mindist = 2.0 + pp->col_radius;
     minp = -1;
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         p = &players[i];
         if (p != pp && p->state == 1) {
             attdir[0] = p->pos[0] - pp->pos[0];
@@ -3189,7 +3813,7 @@ f32 PlayerGetTarget(Player *pp, f32 *ppos, f32 *facedir, f32 *attdir, int *enemy
         attdir[0] = item->objgrp.coll_pos[0] - ppos[0];
         attdir[1] = item->objgrp.coll_pos[1] - ppos[1];
         attdir[2] = item->objgrp.coll_pos[2] - ppos[2];
-        dist = NormalVector2D(attdir) - *(f32 *)(*(u8 **)item + 0xC);
+        dist = NormalVector2D(attdir) - *(f32 *)(*(u8 **)item + offsetof(iteminfo, info.radius));
         if (attdir[0] * facedir[0] + attdir[1] * facedir[1] + attdir[2] * facedir[2] < 0.707f) {
             dist = maxdist;
         } else {
@@ -3205,7 +3829,7 @@ f32 PlayerGetTarget(Player *pp, f32 *ppos, f32 *facedir, f32 *attdir, int *enemy
         dist = closest_enemy(maxdp, maxdist, ppos, facedir, attdir, &eidx, (s32)pp->stat_armor);
         p = (u8 *)CritterGetTarget(ppos, facedir, maxdp, maxdist, tdir, &tdist);
         if (p != NULL && tdist < dist) {
-            if ((u32)((Critter *)p)->hdr == 0) {
+            if ((uptr)((Critter *)p)->hdr == 0) {
                 FatalErrorC("Ack!", 0x800000);
             }
             dist = tdist;
@@ -3225,7 +3849,7 @@ f32 PlayerGetTarget(Player *pp, f32 *ppos, f32 *facedir, f32 *attdir, int *enemy
         }
     }
     if (GamePrefs.multiplayer == 2 && dist >= maxdist) {
-        for (i = 0; i < 4; i++) {
+        for (i = 0; i < MAX_PLAYERS; i++) {
             p = (u8 *)players + i * sizeof(Player);
             if (p != (u8 *)pp && ((Player *)p)->state == 1) {
                 attdir[0] = ((Player *)p)->pos[0] - ppos[0];
@@ -3340,7 +3964,7 @@ s32 DoTransporter(Player *pp, f32 *ppos, f32 *dpos, f32 prad) {
     target = (u8 *)player_collis_trans(pp);
     if (target != NULL) {
         if (pp->trans_away <= 0) {
-            TransporterVec3_Copy(&npos, (TransporterVec3 *)(target + 0x34));
+            TransporterVec3_Copy(&npos, (TransporterVec3 *)(target + offsetof(Item, objgrp.worldmat[3])));
             TransporterVec3_Copy((TransporterVec3 *)pp->transport_pos, &npos);
             if (PointVisible(-prad, (f32 *)&npos) != 0) {
                 if (TransporterFindFloor(&npos, prad) != NULL) {
@@ -3417,7 +4041,7 @@ s32 PlayerCollideItems(Player *pp, f32 *ppos, f32 *npos, f32 *colp, s32 any, Ite
         skip = 0;
         switch (p->info->type) {
         case 1:
-            if ((u32)p->data.powerup.container != 0) {
+            if ((uptr)p->data.powerup.container != 0) {
                 skip = 1;
             }
             break;
@@ -3486,7 +4110,7 @@ s32 PlayerCollidePlayers(Player *pp, f32 *ppos, f32 *npos, f32 *colp, s32 any, f
 
     mindist = 0.0f;
     result = -1;
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         q = &players[i];
         if (i == pp->index) {
             continue;
@@ -3575,8 +4199,8 @@ s32 PlayerCollideEnemies(Player *pp, f32 *ppos, f32 *npos, f32 *colp, f32 prad, 
                 delta[2] = ((Enemy *)e)->objgrp.coll_pos[2] - npos[2];
                 delta[1] = ((Enemy *)e)->objgrp.coll_pos[1] - npos[1];
                 if (delta[0] * delta[0] + delta[2] * delta[2] < rad * rad &&
-                    fabsf_inline(delta[1]) < *(f32 *)(e + 0x23C) /* Enemy.hht; ((Enemy *)e)->hht reorders the loads and adds 4 bytes */ &&
-                    LineCylinderCollide((f32 *)(e + 0x54), rad, hheight, ppos, npos, tcol, 1) != 0) {
+                    fabsf_inline(delta[1]) < *(f32 *)(e + offsetof(Enemy, hht)) /* Enemy.hht; ((Enemy *)e)->hht reorders the loads and adds 4 bytes */ &&
+                    LineCylinderCollide((f32 *)(e + offsetof(Enemy, objgrp.coll_pos)), rad, hheight, ppos, npos, tcol, 1) != 0) {
                     diff1[0] = tcol[0] - npos[0];
                     diff1[2] = tcol[2] - npos[2];
                     d = fqdist(diff1[0], diff1[2]);
@@ -3592,7 +4216,7 @@ s32 PlayerCollideEnemies(Player *pp, f32 *ppos, f32 *npos, f32 *colp, f32 prad, 
             }
         }
     }
-    if (best >= 0 && FastWallCollide(ppos, (f32 *)((u8 *)enemies + best * sizeof(Enemy) + 0x54), NULL, 0) != 0) {
+    if (best >= 0 && FastWallCollide(ppos, (f32 *)((u8 *)enemies + best * sizeof(Enemy) + offsetof(Enemy, objgrp.coll_pos)), NULL, 0) != 0) {
         best = -1;
     }
     CritterCollideStart(npos, prad, NULL);
@@ -3722,7 +4346,11 @@ static inline f32 AbsF(f32 x) { *(u32 *)&x &= 0x7FFFFFFF; return x; }
 static inline f32 VelAngle(f32 *v) { return fqdist(v[0], v[2]); }
 static inline f32 AbsDiff(f32 a, f32 b) { f32 d = a - b; *(u32 *)&d &= 0x7FFFFFFF; return d; }
 
+#ifdef PLATFORM_PC
+static s32 collide_floor_step(Player *pp, f32 *ppos, f32 *dpos, s32 hitwall, f32 prad, f32 phheight)
+#else
 s32 PlayerCollideFloor(Player *pp, f32 *ppos, f32 *dpos, s32 hitwall, f32 prad, f32 phheight)
+#endif
 {
   worldobj *floorcol;
   s32 floorFlags0C;
@@ -3923,6 +4551,71 @@ s32 PlayerCollideFloor(Player *pp, f32 *ppos, f32 *dpos, s32 hitwall, f32 prad, 
   }
 }
 
+#ifdef PLATFORM_PC
+#define ORIGINAL_STEP (1.0f / 30.0f)
+/* The levels have narrow gaps between floors, for example all around the sundial platform of the first Forest level. A hero is
+ * held at the edge of a floor unless one step carries them more than halfway over the gap. The original's steps, at 30
+ * frames a second, do; a step at 144 does not, and the hero stood there for good. So a step that is held back is tried
+ * again at the original's length: if that one gets over, the short one may go on over the gap too. */
+s32 PlayerCollideFloor(Player *pp, f32 *ppos, f32 *dpos, s32 hitwall, f32 prad, f32 phheight)
+{
+  f32 want[3], held[3], wide[3], npos[3];
+  f32 base = pp->floor_base, scale, held_base, water_y, full;
+  void *wobj = pp->floor_wobj, *held_wobj;
+  worldobj *water;
+  worldcol held_col, wide_col;
+  s32 i, ret, wide_ret;
+
+  for (i = 0; i < 3; i++) {
+    want[i] = dpos[i];
+  }
+  ret = collide_floor_step(pp, ppos, dpos, hitwall, prad, phheight);
+  if (ret < 0 || SPF <= 0.0f || SPF > 0.95f * ORIGINAL_STEP || (dpos[0] == want[0] && dpos[2] == want[2])) {
+    return ret;
+  }
+  held_base = pp->floor_base;
+  held_wobj = pp->floor_wobj;
+  held_col = player_floor_col;
+  water = player_water_wobj;
+  water_y = player_water_y;
+  scale = ORIGINAL_STEP / SPF;
+  for (i = 0; i < 3; i++) {
+    held[i] = dpos[i];
+    wide[i] = want[i] * scale;
+  }
+  pp->floor_base = base;
+  pp->floor_wobj = wobj;
+  wide_ret = collide_floor_step(pp, ppos, wide, hitwall, prad, phheight);
+  wide_col = player_floor_col;
+  player_water_wobj = water;
+  player_water_y = water_y;
+  /* over the gap, or, if this step got nowhere at all, along the edge or around the corner that held it */
+  full = AbsF(want[0]) + AbsF(want[2]);
+  if (wide_ret < 1 || ((wide[0] != want[0] * scale || wide[2] != want[2] * scale) &&
+                       (AbsF(held[0]) + AbsF(held[2]) > 0.05f * full || AbsF(wide[0]) + AbsF(wide[2]) < 0.25f * full * scale))) {
+    pp->floor_base = held_base;
+    pp->floor_wobj = held_wobj;
+    player_floor_col = held_col;
+    return ret;
+  }
+  for (i = 0; i < 3; i++) {
+    if (i != 1) {
+      dpos[i] = wide[i] / scale;
+    } else {
+      dpos[i] = want[i];
+    }
+    npos[i] = ppos[i] + dpos[i];
+  }
+  /* on the edge that is nearer, or, over a floor too far down, already on the one across */
+  if (FloorCollide(npos, &player_floor_col, 1, 1, prad, 0.0f, -(3.0 + phheight)) == NULL ||
+      AbsF(player_floor_col.mat[3][1] - base) > 3.0f) {
+    player_floor_col = wide_col;
+  }
+  pp->floor_base = player_floor_col.mat[3][1];
+  return 1;
+}
+#endif
+
 s32 PlayerCheckFloor(Player *pp) {
     f32 boty = -(3.0 + pp->col_height);
 
@@ -4033,6 +4726,17 @@ s32 GetPlayerDMotion(Player *pp, f32 camyaw) {
         pad->edges &= ~0x2000;
         pad->edges |= 0x800;
     }
+#ifdef PLATFORM_PC
+    if (trials_on(TR_NO_MAGIC)) {
+        pad->levels &= ~0x18100;
+        pad->edges &= ~0x18100;
+    }
+    if (trials_on(TR_NO_TURBO)) {   /* the meter stays empty; each of the turbo attacks, the dash and the team combos needs some of it */
+        pp->power_target = 0.0f;
+        pad->levels &= ~0x20800;
+        pad->edges &= ~0x22800;
+    }
+#endif
     action = 0;
     if (pp->hud_flags & 0x40) {
         action = 0x27;
@@ -4065,10 +4769,21 @@ s32 GetPlayerDMotion(Player *pp, f32 camyaw) {
                 action = 0x16;
             } else if ((pad->levels & 0x800) && (pad->edges & 0x200) && pp->power_target >= 0.0) {
                 action = 0x15;
+#ifdef PLATFORM_PC
+            } else if ((pad->edges & 0x800) && (pad->levels & 0x200) && pp->power_target >= 40.0) {
+                /* Turbo pressed just after the quick attack, or while it is held (a held mouse button keeps
+                   attacking), with enough power: the turbo attack too, not only for a new attack press */
+                action = 0x15;
+#endif
             } else if (pad->edges & 0x1000) {
                 action = 2;
             } else {
+#ifdef PLATFORM_PC
+                /* a mouse-made fire angle only aims: it fires while an attack button is down, not by itself */
+                if (pad->firemag > 0.0 && !(pc_mouse_aimed[pp->index & 7] && !(pad->levels & 0x600))) {
+#else
                 if (pad->firemag > 0.0) {
+#endif
                     if (pad->joymag > 0.0) {
                         f32 turn = WRAP_ANGLE(pad->fireang - pad->joyang);
                         if (turn > 0.75 * PI || turn < -0.75 * PI) {
@@ -4181,6 +4896,11 @@ s32 combo_player(Player *pp, f32 maxdist, f32 mindp) {
     if (pp->grab_partner != NULL || pp->grab_pending != NULL || pp->grab_node == NULL) {
         return -1;
     }
+#ifdef PLATFORM_PC
+    if (net_remote(pp->index)) {
+        return -1;   /* their own PC says whom they take */
+    }
+#endif
     if (pp->flags & 0x400) {
         return -1;
     }
@@ -4198,7 +4918,7 @@ s32 combo_player(Player *pp, f32 maxdist, f32 mindp) {
     zuv[1] = pp->mat[9];
     zuv[2] = pp->mat[10];
     NormalVector2D(zuv);
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         q = &players[i];
         if (i == pp->index) {
             continue;

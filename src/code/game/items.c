@@ -51,6 +51,23 @@
 #include "game/libc.h"
 #include "game/vec3f.h"
 
+/* flying rocks and debris gain speed per GameCube frame */
+#ifdef PLATFORM_PC
+#define FALL30(v) (v) * pc_frames30
+#else
+#define FALL30(v) v
+#endif
+#ifdef PLATFORM_PC
+#include "../../../port/host/coop.h"
+#include "../../../port/host/party.h"
+#include "../../../port/host/net_game.h"
+#include "../../../port/host/trials.h"
+#include "../../../port/host/trialmods.h"
+#include "../../../port/host/rewards.h"
+#define MaxKeysPerPlayer rewards_most_keys(pp->index)
+#define MaxPotionsPerPlayer rewards_most_potions(pp->index)
+#endif
+
 void ProcessEnemyItem(Item *, f32 *, f32 *);
 s32 generate_now(Item *, f32 *, s32, s32);
 /* call-site casts: callers pass ints or other pointer types; without them the
@@ -72,12 +89,12 @@ static char tbuf[32];
 static f32 PlayerInitStartYaw[14];
 /* globals are laid out in reverse definition order (swapping two changes main.dol) */
 f32 RockFlyCenter[3]; /* safe rocks fly away from this point; nothing writes it */
-atree seethru_atree[4];
-struct mbnode* seethru_node[4];
-s32 seethru_parent[4];
-Item* seethru_chest[4];
-s32 seethru_contents[4];
-void* seethru_frame[4];
+atree seethru_atree[MAX_PLAYERS];
+struct mbnode* seethru_node[MAX_PLAYERS];
+sptr seethru_parent[MAX_PLAYERS];
+Item* seethru_chest[MAX_PLAYERS];
+s32 seethru_contents[MAX_PLAYERS];
+void* seethru_frame[MAX_PLAYERS];
 worldobj* item_wobjs[150];
 f32 RunePos[3];
 MILESTONE Milestones[128];
@@ -118,6 +135,9 @@ static inline s32 FindInfoIndex(s32 type, s32 subtype, char* desc)
     }
     return -1;
 }
+#ifdef PLATFORM_PC /* this unit's own static copy, apart from controls.c's sqrtf (controls.h) */
+#define sqrtf items_sqrtf
+#endif
 static inline f32 sqrtf(f32 x) {
     volatile f32 y;
     if (x > 0.0f) {
@@ -181,6 +201,12 @@ void LoadItems(void) {
         sprintf(tbuf, "items/%s", WorldItemDesc());
         item_model = LoadModel(tbuf, &item_anim, 0, -1);
     }
+#ifdef PLATFORM_PC
+    if (item_model < 0 && BossType >= 0 && trials_rush()) {
+        sprintf(tbuf, "items/levelT");   /* the portal to the next fight */
+        item_model = LoadModel(tbuf, &item_anim, 0, -1);
+    }
+#endif
     if (item_model2 < 0) {
         sprintf(tbuf, "items/level%s", LevelItemDesc());
         if (FileExists(tbuf, sObjectsFile) != 0) {
@@ -228,7 +254,7 @@ void SetupWeaponPowerupTexMods(void) {
     if (powerup_anim != NULL) {
         InitTexMods(powerup_anim, powerup_model);
     }
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         SetupPlayerTexMods(i);
     }
 }
@@ -297,7 +323,7 @@ void InitItemInfoData(void) {
             keys_icon_atree = AtreeMatch(powerup_anim, "KEYRING", 0);
         }
     }
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         seethru_node[i] = MBNewNode(ItemRootNode, NULL, 4);
         seethru_parent[i] = 0;
         seethru_atree[i].root = NULL;
@@ -1076,6 +1102,9 @@ void (SetItem)(Item* item, iteminst* inst, iteminfo* info, f32* mat)
         info = &WorldInfo.iteminfo[
             (&info->info.coltype)[choice]];
     }
+#ifdef PLATFORM_PC
+    info = trials_item(info);   /* the random portal's modifiers: another kind in its place */
+#endif
 
     type = info->type;
     subtype = info->info.subtype;
@@ -1144,6 +1173,7 @@ void (SetItem)(Item* item, iteminst* inst, iteminfo* info, f32* mat)
 #define DATA_U16(off) (*(u16*)&item->data.raw[(off)])
 #define DATA_S32(off) (*(s32*)&item->data.raw[(off)])
 #define DATA_U32(off) (*(u32*)&item->data.raw[(off)])
+#define DATA_PTR(off) (*(sptr*)&item->data.raw[(off)])
 #define DATA_F32(off) (*(f32*)&item->data.raw[(off)])
 #define DATA_S8(off)  (*(s8*)&item->data.raw[(off)])
 #define DATA_U8(off)  (*(u8*)&item->data.raw[(off)])
@@ -1236,13 +1266,13 @@ void (SetItem)(Item* item, iteminst* inst, iteminfo* info, f32* mat)
     case 2:
         DATA_S16(0) = (s16)PARAM_S32(0, -1);
         DATA_S16(2) = 0;
-        DATA_S32(8) = 0;
-        DATA_S32(12) = 0;
+        DATA_PTR(offsetof(itemdata, container.attatch)) = 0;
+        DATA_PTR(offsetof(itemdata, container.contents)) = 0;
         {
             f32 z = mat[10];
             DATA_F32(4) = atan2(mat[8], z);
         }
-        DATA_S16(16) = PARAM_S16(4, 0);
+        DATA_S16(offsetof(itemdata, container.value)) = PARAM_S16(4, 0);
         break;
 
     case 5:
@@ -1277,7 +1307,7 @@ void (SetItem)(Item* item, iteminst* inst, iteminfo* info, f32* mat)
                     Errorf("Item has wobjidx > max: %d",
                                 WorldInfo.nwobjs, wobj_index);
                 } else {
-                    u8* w = (u8*)WorldInfo.wobjs + wobj_index * 0x3C;
+                    u8* w = (u8*)WorldInfo.wobjs + wobj_index * sizeof(worldobj);
                     wobj = w;
                     if (((worldobj*)w)->nodeptr == NULL) {
                         Errorf("ITEM TARGET WOBJ %s: OBJECT NOT FOUND", wobj);
@@ -1285,7 +1315,7 @@ void (SetItem)(Item* item, iteminst* inst, iteminfo* info, f32* mat)
                     }
                 }
             }
-            DATA_S32(0) = (s32)wobj;
+            DATA_PTR(offsetof(itemdata, trigger.target)) = (sptr)wobj;
             if (wobj != NULL) {
                 if (((worldobj*)wobj)->flags & 0x800) {
                     /* wobj is a worldobj, but the typed `->flags |=` form adds an addi for the
@@ -1301,24 +1331,24 @@ void (SetItem)(Item* item, iteminst* inst, iteminfo* info, f32* mat)
                 *(u32*)(wobj + 0x10) |= 0x100000;
             }
             trigger_flags |= *(s16*)&inst->params[2] & ~0xFF;
-            DATA_S16(4) = (s16)trigger_flags;
+            DATA_S16(offsetof(itemdata, trigger.flags)) = (s16)trigger_flags;
             if (inst->params[4] == 0xFF) {
-                DATA_F32(12) = 0.01f;
+                DATA_F32(offsetof(itemdata, trigger.rad)) = 0.01f;
             } else {
-                DATA_F32(12) = (f32)(0.5 * (f64)inst->params[4]);
+                DATA_F32(offsetof(itemdata, trigger.rad)) = (f32)(0.5 * (f64)inst->params[4]);
             }
-            DATA_U8(6) = inst->params[6];
-            DATA_U8(7) = inst->params[7];
+            DATA_U8(offsetof(itemdata, trigger.id)) = inst->params[6];
+            DATA_U8(offsetof(itemdata, trigger.nextid)) = inst->params[7];
         } else {
-            DATA_S32(0) = 0;
-            DATA_U16(4) = 0;
-            DATA_F32(12) = 0.0f;
-            DATA_U8(6) = 0;
-            DATA_U8(7) = 0;
+            DATA_PTR(offsetof(itemdata, trigger.target)) = 0;
+            DATA_U16(offsetof(itemdata, trigger.flags)) = 0;
+            DATA_F32(offsetof(itemdata, trigger.rad)) = 0.0f;
+            DATA_U8(offsetof(itemdata, trigger.id)) = 0;
+            DATA_U8(offsetof(itemdata, trigger.nextid)) = 0;
         }
-        DATA_S32(8) = 0;
-        DATA_S16(16) = 0;
-        DATA_S16(18) = -1;
+        DATA_PTR(offsetof(itemdata, trigger.next)) = 0;
+        DATA_S16(offsetof(itemdata, trigger.idletime)) = 0;
+        DATA_S16(offsetof(itemdata, trigger.camid)) = -1;
 
         if (wobj != NULL && CurWorld == 13) {
             s32 player;
@@ -1326,11 +1356,16 @@ void (SetItem)(Item* item, iteminst* inst, iteminfo* info, f32* mat)
             u32 player_flags = 0;
             s32 activate = 0;
 
-            switch (DATA_U8(6)) {
+            switch (DATA_U8(offsetof(itemdata, trigger.id))) {
             case 104:
             case 199:
-                for (player = 0; player < 4; player++) {
+                for (player = 0; player < MAX_PLAYERS; player++) {
                     u8* q = (u8*)players + player * sizeof(Player);
+#ifdef PLATFORM_PC
+                    if (player != pc_leader()) {
+                        continue;
+                    }
+#endif
                     if (((Player*)q)->state != 0) {
                         u8* p = q;
                         s32 player_index;
@@ -1340,6 +1375,11 @@ void (SetItem)(Item* item, iteminst* inst, iteminfo* info, f32* mat)
                             ((Player*)p)->save_backup.stuff[player_index].runes;
                     }
                 }
+#ifdef PLATFORM_PC
+                if (net_progress() != NULL) {
+                    flags = net_progress()->waves[8];
+                }
+#endif
                 if (flags & 1) {
                     activate = 1;
                 }
@@ -1347,7 +1387,7 @@ void (SetItem)(Item* item, iteminst* inst, iteminfo* info, f32* mat)
             }
 
             if (activate != 0) {
-                s16* anim = (s16 *)FindWobjWanim((s32)wobj);
+                s16* anim = (s16 *)FindWobjWanim((sptr)wobj);
                 wobj[0x17] = '/';
                 wobj[0x16] = '/';
                 ((worldobj*)wobj)->flags |= 0xA00000;
@@ -1361,17 +1401,17 @@ void (SetItem)(Item* item, iteminst* inst, iteminfo* info, f32* mat)
 
     case 12:
         if (inst != NULL && *(s32*)&inst->params[0] >= 0) {
-            DATA_S32(0) =
-                (s32)((u8*)WorldInfo.wobjs +
-                      *(s32*)&inst->params[0] * 0x3C);
-            DATA_F32(4) = *(f32*)&inst->params[4];
+            DATA_PTR(offsetof(itemdata, rot.target)) =
+                (sptr)((u8*)WorldInfo.wobjs +
+                      *(s32*)&inst->params[0] * (s32)sizeof(worldobj));
+            DATA_F32(offsetof(itemdata, rot.speed)) = *(f32*)&inst->params[4];
         } else {
-            DATA_S32(0) = 0;
-            DATA_F32(4) = 0.0f;
+            DATA_PTR(offsetof(itemdata, rot.target)) = 0;
+            DATA_F32(offsetof(itemdata, rot.speed)) = 0.0f;
         }
-        DATA_F32(8) =
+        DATA_F32(offsetof(itemdata, rot.delta)) =
             inst != NULL ? *(f32*)&inst->params[8] : 0.0;
-        DATA_F32(12) = 0.0f;
+        DATA_F32(offsetof(itemdata, rot.curang)) = 0.0f;
         if (item->info->info.subtype != 2) {
             attach_geometry = 0;
         }
@@ -1494,14 +1534,14 @@ void (SetItem)(Item* item, iteminst* inst, iteminfo* info, f32* mat)
     case 11:
         DATA_S32(0) = PARAM_S32(0, 0);
         DATA_S32(4) = PARAM_S32(4, 0);
-        DATA_S32(8) = 0;
+        DATA_PTR(offsetof(itemdata, trans.dest)) = 0;
         break;
 
     case 13:
         DATA_F32(0) =
             inst != NULL ? *(f32*)&inst->params[0] : 0.0f;
-        DATA_S16(12) = (s16)PARAM_S32(4, 0);
-        if (inst != NULL && DATA_S16(12) == 0) {
+        DATA_S16(offsetof(itemdata, sound.musicarea)) = (s16)PARAM_S32(4, 0);
+        if (inst != NULL && DATA_S16(offsetof(itemdata, sound.musicarea)) == 0) {
             for (i = 0; i < strlen(inst->desc); i++) {
                 inst->desc[i] = (char)toupper(inst->desc[i]);
             }
@@ -1511,11 +1551,11 @@ void (SetItem)(Item* item, iteminst* inst, iteminfo* info, f32* mat)
         } else {
             DATA_S32(4) = -1;
         }
-        DATA_S16(14) = 0;
-        DATA_S16(16) = PARAM_S16(8, 0);
-        DATA_S16(18) = PARAM_S16(10, 0);
+        DATA_S16(offsetof(itemdata, sound.active)) = 0;
+        DATA_S16(offsetof(itemdata, sound.fade)) = PARAM_S16(8, 0);
+        DATA_S16(offsetof(itemdata, sound.flags)) = PARAM_S16(10, 0);
         strncpy(item->info->info.desc, inst->desc, 16);
-        DATA_S32(8) = (s32)FindWorldAnimNode(&mat[12], 10.0f);
+        DATA_PTR(offsetof(itemdata, sound.parent)) = (sptr)FindWorldAnimNode(&mat[12], 10.0f);
         attach_geometry = 0;
         item->active |= 0x40;
         break;
@@ -1551,8 +1591,8 @@ void (SetItem)(Item* item, iteminst* inst, iteminfo* info, f32* mat)
         DATA_S32(0) = (s32)item->info->info.properties;
         DATA_S32(4) = item->info->info.value;
         DATA_F32(8) = (f32)item->info->info.activeon;
-        DATA_S32(12) = 0;
-        DATA_S16(16) = 0;
+        DATA_PTR(offsetof(itemdata, powerup.container)) = 0;
+        DATA_S16(offsetof(itemdata, powerup.nograb)) = 0;
         {
         s32 st = item->info->info.subtype;
         subtype = st;
@@ -1629,14 +1669,14 @@ void (SetItem)(Item* item, iteminst* inst, iteminfo* info, f32* mat)
                                                item_model, -1)) >= 0) {
                 void* node = AtreeFindMbidxNode(item->atree.root, mbidx);
                 if (node != NULL) {
-                    DATA_S32(8) = *(s32*)node;
+                    DATA_PTR(offsetof(itemdata, container.attatch)) = *(sptr*)node;
                     MBTreeSetFlags(*(void**)node, 1, 0);
                 }
             }
         }
         break;
     case 8:
-        *((u8*)item + 0x83) |= 4;
+        *((u8*)item + offsetof(Item, atree.animinfo.flags)) |= 4;
         break;
     case 1:
         switch (subtype) {
@@ -1654,6 +1694,7 @@ void (SetItem)(Item* item, iteminst* inst, iteminfo* info, f32* mat)
 #undef DATA_S16
 #undef DATA_U16
 #undef DATA_S32
+#undef DATA_PTR
 #undef DATA_U32
 #undef DATA_F32
 #undef DATA_S8
@@ -1770,6 +1811,9 @@ Item* (NewItemPtr)(void) {
     memset(p, 0, sizeof(Item));
     p->ctriidx = -1;
     p->gridnext = save;
+#ifdef PLATFORM_PC
+    net_item_slot(i);
+#endif
     return p;
 }
 
@@ -1813,6 +1857,25 @@ void (PlaceItem)(Item *item) {
         }
     }
 }
+
+#ifdef PLATFORM_PC
+/* what somebody let fall: PlaceItem looks 10 down for a floor and leaves the item in the air without one, so that
+   the loot of a high flying enemy hung in the sky (always for a gargoyle, online for whoever came to the level later).
+   And loot its enemy carried off the lift it began on still hung on that lift, and went up with it */
+void pc_place_dropped(Item *item) {
+    f32* pos;
+    worldcol below;
+    if (item == NULL || item->objgrp.node == NULL) return;
+    if (item->objgrp.node->parent != ItemRootNode) MBNodeSetParent(item->objgrp.node, ItemRootNode);   /* PlaceItem ties it to what it lies on now */
+    pos = item->objgrp.worldmat[3];
+    FloorPos(pos, 0, pos[1], 1.0f);
+    if (floor_col.wobj == NULL && pos[1] > WldBtm) {
+        memset(&below, 0, sizeof below);
+        if (FloorCollide(pos, &below, 1, 0, 1.0f, 4.0f, WldBtm - pos[1]) != NULL) pos[1] = below.mat[3][1];
+    }
+    PlaceItem(item);
+}
+#endif
 
 static inline iteminst *GetItemInst(iteminst *ents, s32 i) {
     return &ents[i];
@@ -1861,6 +1924,9 @@ void AddItemInstList(void) {
     ents = WorldInfo.iteminst;
     n = WorldInfo.niteminsts;
     RandomItemNum = pbLoad;
+#ifdef PLATFORM_PC
+    RandomItemNum = net_item_seed(RandomItemNum);
+#endif
     SetPlayerVars();
     MaxItems = n + 500;
     Items = AllocMem(MaxItems * sizeof(Item));
@@ -1878,6 +1944,10 @@ void AddItemInstList(void) {
     }
     MatchTransporters();
     LinkTriggers();
+#ifdef PLATFORM_PC
+    net_items_loaded();
+    trials_items_loaded();   /* after it: these are this PC's own, other versions don't have them */
+#endif
 }
 
 s32 SafeRockSetup(s32 *itemidx, s32 max, s32 hide) {
@@ -2083,12 +2153,20 @@ Item* (AddItem)(s32 type, s32 subtype, char *desc, void *mat) {
     s32 i;
     Item *ret;
 
+#ifdef PLATFORM_PC
+    if (net_follows() || net_replays()) {
+        return NULL;   /* online the host adds it, and tells */
+    }
+#endif
     i = FindInfoIndexCopy(type, subtype, desc);
     if (i < 0) {
         Errorf("Unable to AddItem '%s'", desc);
         return NULL;
     }
     ret = AddItemSubCopy(&WorldInfo.iteminfo[i], mat);
+#ifdef PLATFORM_PC
+    net_item_made(ret);
+#endif
     return ret;
 }
 
@@ -2099,7 +2177,7 @@ s32 (OnWobj)(void *wobj, s32 check_enemies) {
 
     p = players;
     q = enemies;
-    for (i = 0; i < 4; i++, p++) {
+    for (i = 0; i < MAX_PLAYERS; i++, p++) {
         if (p->state == 1 || p->state == 8 || PlayerSelecting(i)) {
             if ((void *)p->floor_wobj == wobj) {
                 return 2;
@@ -2136,7 +2214,7 @@ f32 (DistanceToClosestPlayer)(f32 *pos) {
             min_dist = 10.0f;
         }
     } else {
-        for (i = 0, p = players; i < 4; i++, p++) {
+        for (i = 0, p = players; i < MAX_PLAYERS; i++, p++) {
             if (p->state == 1) {
                 dx = p->pos[0] - pos[0];
                 dy = p->pos[1] - pos[1];
@@ -2308,7 +2386,11 @@ void (place_logic12)(gendata *gen, s32 e) {
         ep->birth_pos[0] = ep->objgrp.worldmat[3][0];
         ep->birth_pos[1] = ep->objgrp.worldmat[3][1];
         ep->birth_pos[2] = ep->objgrp.worldmat[3][2];
+#ifdef PLATFORM_PC
+        if (gen->numenemies >= coop_enemy_cap(gen->maxenemies)) {
+#else
         if (gen->numenemies >= gen->maxenemies) {
+#endif
             gen->flags = 7;
             gen->num_generated = 3;
         }
@@ -2409,6 +2491,22 @@ Item *(find_closest_item)(f32 *pos, f32 rad, s32 type, f32 *mindist, f32 *mindis
 }
 
 
+#ifdef PLATFORM_PC
+/* triggerstate has room for four players beside its two state bits: players 5 to 8 share the bits of 1 to 4 there, and
+   `checked` (which nothing uses) keeps the full list */
+static s32 pc_trig_mask(worldobj *t, s32 mask) {
+    t->checked = (s8)mask;
+    return (mask | mask >> 4) & 0xF;
+}
+#define TRIG_MASK(t, mask) pc_trig_mask(t, mask)
+/* A switch that works only while somebody stands on it, such as those of the vanishing bridges in the Swamp:
+ * ProcessItemWobjs clears its state every frame, so on a guest's PC it has to be set every frame too. */
+s32 pc_trigger_held(const Item *item) {
+    return item->data.trigger.target != NULL && !(item->data.trigger.flags & 0x47);
+}
+#else
+#define TRIG_MASK(t, mask) (mask)
+#endif
 void ProcessItemWobjs(void) {
     s32 n;
     s32 i;
@@ -2677,6 +2775,9 @@ static inline void did_generate(Item *item, s32 max) {
     gendata *g = &item->data.gen;
 
     g->counter = (s16)(s32)(6.0f * g->interval * (1.0f + g->genratio));
+#ifdef PLATFORM_PC
+    g->counter = (s16)tm_gen_wait(item, coop_spawn_wait(g->counter));
+#endif
     g->genratio += 1.0f / (2.0f * max);
     if (g->genratio > 1.0f) {
         g->genratio = 0.0f;
@@ -2731,7 +2832,7 @@ static inline f32 distance_to_closest_player(f32 *pos) {
     f32 best;
 
     best = 100000.0f;
-    for (k = 0, p = players; k < 4; k++, p++) {
+    for (k = 0, p = players; k < MAX_PLAYERS; k++, p++) {
         if (p->state == 1) {
             dx = pos[0] - p->pos[0];
             dy = pos[1] - p->pos[1];
@@ -2742,6 +2843,29 @@ static inline f32 distance_to_closest_player(f32 *pos) {
     }
     return best;
 }
+
+#ifdef PLATFORM_PC
+/* online, at a guest: a switch as the host's game has it */
+static void pc_trigger_follow(Item *o, worldobj *t) {
+    if ((o->data.trigger.flags & 0x40) && o->playermask != 0) {   /* what is missing: each PC tells its own heroes */
+        s32 v = o->data.trigger.id;
+        if (v < 100) {
+            if (AnyPlayerHasAllCrystals(v) == 0) {
+                TowerNeedCrystalsMsg(o->playermask, v);
+            }
+        } else if (v - 101 < 3 && AnyPlayerHasAllGargItems(v - 101) == 0) {
+            TowerNeedGargItemsMsg(o->playermask, v - 101);
+        }
+    }
+    if (pc_trigger_held(o) && (o->daction != 0 || (o->playermask != 0 && !(o->data.trigger.flags & 0x540)))) {
+        /* down for the host (net_trigger tells when that ends), or under a hero seen here */
+        t->triggerstate = (s8)TRIG_MASK(t, o->playermask != 0 ? o->playermask : 1);
+        t->triggerstate |= 0x20;
+    }
+    o->playermask = 0;
+    o->atree.animinfo.repeat = 0;
+}
+#endif
 
 void ProcessItems(void) {
     Item *o;
@@ -2794,10 +2918,22 @@ void ProcessItems(void) {
             camdelta[0] = StdCam->attn.x - o->objgrp.attn_pos[0];
             camdelta[1] = StdCam->attn.y - o->objgrp.attn_pos[1];
             camdelta[2] = StdCam->attn.z - o->objgrp.attn_pos[2];
+#ifdef PLATFORM_PC
+            if (camdelta[0] * camdelta[0] + camdelta[1] * camdelta[1] + camdelta[2] * camdelta[2] > debugcam_item_dist_sq * party_reach() * party_reach() * gfx_extra_wide() * gfx_extra_wide()) {
+#else
             if (camdelta[0] * camdelta[0] + camdelta[1] * camdelta[1] + camdelta[2] * camdelta[2] > debugcam_item_dist_sq) {
+#endif
                 vis = 0;
             }
         }
+#ifdef PLATFORM_PC
+        if (vis == 0) {
+            vis = party_near(o->objgrp.attn_pos, o->visrad); /* a hero away from the main view sees it */
+        }
+        if (vis == 0 && net_on() && ((o->active & 0x100) || (type == 10 && (o->active & 1)))) {
+            vis = 1; /* another PC's hero took or broke it: it goes away here too */
+        }
+#endif
         if (mode == 0 || o->info->type == 10) {
             if (vis != 0) {
                 o->active |= 0x4000;
@@ -3002,6 +3138,9 @@ void ProcessItems(void) {
                 break;
             }
             cnt = s->maxenemies;
+#ifdef PLATFORM_PC
+            cnt = tm_gen_cap(o, cnt, coop_enemy_cap(cnt));
+#endif
             if (s->ai == 15) {
                 generate_single(o, 15, 0);
                 break;
@@ -3125,7 +3264,7 @@ void ProcessItems(void) {
                 } else if (o->data.container.contents == NULL && sub != 0x2B && sub != 0x2F) {
                     RemoveItemGeo(o);
                 }
-                for (k = 0; k < 25; k++) {
+                for (k = 0; k < ENEMY_SLOTS; k++) {
                     Enemy *e = &enemies[k];
                     s32 *p = &e->guard_closest;
 
@@ -3149,6 +3288,9 @@ void ProcessItems(void) {
             s32 sub = o->info->info.subtype;
             worldobj *t;
             s32 fl;
+#ifdef PLATFORM_PC
+            s32 pc_state, pc_flags;
+#endif
 
             if (o->active & 0x400) {
                 break;
@@ -3157,6 +3299,14 @@ void ProcessItems(void) {
                 o->data.trigger.idletime -= vb_elapsed;
             }
             t = o->data.trigger.target;
+#ifdef PLATFORM_PC
+            if (net_follows()) {   /* online the host works the switches */
+                pc_trigger_follow(o, t);
+                break;
+            }
+            pc_state = t != NULL ? t->triggerstate : 0;
+            pc_flags = t != NULL ? t->flags : 0;
+#endif
             if (o->data.trigger.flags & 0x40) {
                 s32 v = o->data.trigger.id;
                 Item *p;
@@ -3182,10 +3332,10 @@ void ProcessItems(void) {
             }
             if (o->playermask != 0) {
                 if (o->data.trigger.flags & 0x100) {
-                    s32 bits = -16;
+                    s32 bits = -(1 << MAX_PLAYERS);
                     s32 k;
 
-                    for (k = 0; k < 4; k++) {
+                    for (k = 0; k < MAX_PLAYERS; k++) {
                         if (players[k].state == 1 &&
                             (players[k].floor_wobj == (worldobj *)t ||
                              (players[k].floor_wobj != NULL && players[k].floor_wobj->parent == t))) {
@@ -3235,17 +3385,21 @@ void ProcessItems(void) {
                     if (mask != 0) {
                         s32 b = (s8)t->triggerstate;
                         s32 ok = TRUE;
+#ifdef PLATFORM_PC
+                        s32 lo = (b & 0xF) ? (u8)t->checked : 0; /* who stands on it (pc_trig_mask) */
+#else
                         s32 lo = b & 0xF;
+#endif
 
                         if (!(b & 0x10)) {
                             if (lo < (lo | mask)) {
                                 t->triggerstate &= ~0xF;
-                                t->triggerstate |= mask;
+                                t->triggerstate |= TRIG_MASK(t, mask);
                             }
                             if (o->data.trigger.idletime <= 0) {
                                 t->triggerstate ^= 0x20;
                                 t->triggerstate &= ~0xF;
-                                t->triggerstate |= mask;
+                                t->triggerstate |= TRIG_MASK(t, mask);
                             } else {
                                 ok = FALSE;
                             }
@@ -3264,7 +3418,7 @@ void ProcessItems(void) {
                     }
                 } else {
                     if (mask != 0) {
-                        t->triggerstate = (s8)mask;
+                        t->triggerstate = (s8)TRIG_MASK(t, mask);
                         t->triggerstate |= 0x20;
                         o->daction = 2;
                     } else {
@@ -3293,6 +3447,9 @@ void ProcessItems(void) {
                     TriggerCameraActivate((u8 *)t, p->pos, p->pyr, pc, 30, 0);
                 }
             }
+#ifdef PLATFORM_PC
+            net_trigger(o, next, pc_state, pc_flags, o->daction != 0 && next == 0 ? (mask != 0 ? 2 : 1) : 0);
+#endif
             o->atree.animinfo.repeat = 0;
             if (trig_cam_active != 0) {
                 break;
@@ -3300,11 +3457,18 @@ void ProcessItems(void) {
             if (o->data.trigger.flags & 0xC0) {
                 break;
             }
+#ifdef PLATFORM_PC
+            if (o->playermask == 0) {
+                o->active &= ~0x2000; /* everybody left: Sumner's hints can come up again */
+            }
+            o->playermask = 0;
+#else
             if (o->playermask & 0xF) {
                 o->playermask &= ~0xF;
             } else {
                 o->playermask = 0;
             }
+#endif
             break;
         }
 
@@ -3316,7 +3480,7 @@ void ProcessItems(void) {
                     if (LockCamReq != 0 && (t->flags & 4)) {
                         break;
                     }
-                    fw = o->data.rot.speed * (u32)vb_elapsed;
+                    fw = o->data.rot.speed * VB_SMOOTH((u32)vb_elapsed);
                     o->daction = 2;
                     if (t->nodeptr != NULL) {
                         t->flags &= ~1;
@@ -3332,7 +3496,7 @@ void ProcessItems(void) {
                         o->daction = 2;
                     } else {
                         AudioRotator(0, t->nodeptr->mat[3]);
-                        fw = o->data.rot.speed * (u32)vb_elapsed;
+                        fw = o->data.rot.speed * VB_SMOOTH((u32)vb_elapsed);
                         o->data.rot.curang += fw;
                         o->daction = 2;
                         if (t->nodeptr != NULL) {
@@ -3362,10 +3526,15 @@ void ProcessItems(void) {
             if (o->info->info.subtype == 0x32) {
                 s32 v = o->data.exit.onexit;
 
+#ifdef PLATFORM_PC
+                if (net_follows()) {
+                    v = 0;   /* online the host's PC decides, and everybody goes along */
+                }
+#endif
                 if (v != 0 && skip_wave < 3 && !(o->active & 1)) {
                     s32 w;
 
-                    for (k = 0; k < 4; k++) {
+                    for (k = 0; k < MAX_PLAYERS; k++) {
                         if (v & (1 << k)) {
                             break;
                         }
@@ -3375,9 +3544,12 @@ void ProcessItems(void) {
                     skip_wave = w + 3;
                     SaveStage(i, k, players[k].pos, w);
                     init_got_it();
+#ifdef PLATFORM_PC
+                    net_item_gone(o);
+#endif
                 }
             } else {
-                for (k = 0; k < 4; k++) {
+                for (k = 0; k < MAX_PLAYERS; k++) {
                     s32 st = players[k].state;
 
                     if (st == 1 || (u32)(players[k].state - 4) <= 1) {
@@ -3386,7 +3558,7 @@ void ProcessItems(void) {
                 }
                 o->active |= 1;
                 o->active &= ~0x400;
-                for (k = 0; k < 4; k++) {
+                for (k = 0; k < MAX_PLAYERS; k++) {
                     if (players[k].state == 5) {
                         n++;
                     }
@@ -3404,12 +3576,12 @@ void ProcessItems(void) {
                         o->data.exit.onexit = 0;
                     }
                     if (o->action == 4 && o->activetime <= 0) {
-                        for (k = 0; k < 4; k++) {
+                        for (k = 0; k < MAX_PLAYERS; k++) {
                             if (players[k].state == 4) {
                                 break;
                             }
                         }
-                        if (k >= 4) {
+                        if (k >= MAX_PLAYERS) {
                             ExitState = 15;
                         } else {
                             ExitState = 14;
@@ -3473,7 +3645,11 @@ void ProcessItems(void) {
             if (o->data.sound.parent != NULL) {
                 GetWorldMat(o->data.sound.parent, o->objgrp.worldmat[0], 0);
             }
+#ifdef PLATFORM_PC
+            d = net_listen_distance(o->objgrp.worldmat[3]);   /* online: from this PC's own heroes */
+#else
             d = DistanceToClosestPlayer(o->objgrp.worldmat[3]);
+#endif
             if (o->data.sound.musicarea > 0) {
                 if (d < range && o->data.sound.musicarea - 1 > bestTime) {
                     bestId = o->data.sound.fade;
@@ -3533,8 +3709,14 @@ void ProcessItems(void) {
             } else if (o->data.obsticle.flash == 1) {
                 MBTreeSetAltTex(o->objgrp.node, -2, WorldInfo.whitetex, 0);
                 MBTreeSetFlags(o->objgrp.node, 0x4000, 1);
-                o->data.obsticle.flash = 0;
-                o->data.obsticle.timer = 0;
+#ifdef PLATFORM_PC
+                o->data.obsticle.timer += (s32)(64.0f * pc_frames30 + 0.5f);
+                if (o->data.obsticle.timer >= 62)   /* white for one GameCube frame */
+#endif
+                {
+                    o->data.obsticle.flash = 0;
+                    o->data.obsticle.timer = 0;
+                }
             } else {
                 MBTreeSetAltTex(o->objgrp.node, -1, 0, 0);
                 MBTreeClearFlags(o->objgrp.node, 0x4000, 1);
@@ -3598,17 +3780,17 @@ void ProcessItems(void) {
 
                     ExtractYPR(o->objgrp.worldmat[0], (f32 *)&v);
                     if (o->info->info.subtype == 0x31) {
-                        o->data.obsticle.vel[1] -= 1.0;
+                        o->data.obsticle.vel[1] -= FALL30(1.0);
                         /* 10 and 20 degrees in radians; the stored doubles are one ulp above
                          * 3.141592654 / 18 and / 9, so those expressions do not match */
                         v.x += 0.17453292522222225 * sx * SPF;
                         v.z += 0.17453292522222225 * sz * SPF;
                     } else if (o->info->info.subtype == 0x35) {
-                        o->data.obsticle.vel[1] -= 2.0;
+                        o->data.obsticle.vel[1] -= FALL30(2.0);
                         v.x += 3.141592654 / 180 * sx * SPF;
                         v.z += 3.141592654 / 180 * sz * SPF;
                     } else {
-                        o->data.obsticle.vel[1] -= 2.0;
+                        o->data.obsticle.vel[1] -= FALL30(2.0);
                         v.x += 0.3490658504444445 * sx * SPF;
                         v.z += 0.3490658504444445 * sz * SPF;
                     }
@@ -3699,11 +3881,19 @@ void (ProcessEnemyItem)(Item *item, f32 *ipos, f32 *idir) {
     f32 mat1[4][4];
     Critter *obj;
     s32 idx;
+#ifdef PLATFORM_PC
+    s32 beside;
+#endif
 
     type = idx = sub->etype;
     if (idx < 0) {
         return;
     }
+#ifdef PLATFORM_PC
+    if (net_follows()) {
+        return;   /* online the host wakes the enemies */
+    }
+#endif
     if ((game_mode & 0x8000) && game_mode != 0x8006 && game_mode != 0x8003) {
         return;
     }
@@ -3713,16 +3903,36 @@ void (ProcessEnemyItem)(Item *item, f32 *ipos, f32 *idir) {
     if (Options.gen_active == 0) {
         return;
     }
+#ifdef PLATFORM_PC
+    /* the same on every shape of picture: a wider one than 16:9 wakes none farther out, but those beside its heroes */
+    beside = party_beside(item->objgrp.worldmat[3], 4.0f * item->visrad) && MBWorldSphereVisible(item->objgrp.worldmat[3], 4.0f * item->visrad);
+    if (!beside && pc_visible_16_9(item->objgrp.worldmat[3], 4.0f * item->visrad) == 0 &&
+        party_near(item->objgrp.worldmat[3], 4.0f * item->visrad) == 0) {
+#else
     if (MBWorldSphereVisible(item->objgrp.worldmat[3], 4.0f * item->visrad) == 0) {
+#endif
         return;
     }
     if (item->data.enemy.etype == 0x1F && NumVirtualPlayers <= 1) {
         return;
     }
+#ifdef PLATFORM_PC
+    {
+        const f32 *focus = party_focus(item->objgrp.worldmat[3], Cam[0].attn);
+        delta[0] = focus[0] - item->objgrp.worldmat[3][0];
+        delta[1] = focus[1] - item->objgrp.worldmat[3][1];
+        delta[2] = focus[2] - item->objgrp.worldmat[3][2];
+    }
+#else
     delta[0] = Cam[0].attn[0] - item->objgrp.worldmat[3][0];
     delta[1] = Cam[0].attn[1] - item->objgrp.worldmat[3][1];
     delta[2] = Cam[0].attn[2] - item->objgrp.worldmat[3][2];
+#endif
+#ifdef PLATFORM_PC
+    if (!beside && sqrtf(delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]) > 50.0 * party_reach()) {
+#else
     if (sqrtf(delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]) > 50.0) {
+#endif
         return;
     }
     if (type == 0x1D || type == 0x1E || type == 0x20) {
@@ -3735,6 +3945,9 @@ void (ProcessEnemyItem)(Item *item, f32 *ipos, f32 *idir) {
         if (!(item->active & 1)) {
             item->active |= 1;
             item->daction = 1;
+#ifdef PLATFORM_PC
+            net_item_woke(item);
+#endif
             return;
         }
         if (item->activetime > 0) {
@@ -3756,6 +3969,10 @@ void (ProcessEnemyItem)(Item *item, f32 *ipos, f32 *idir) {
         break;
     }
     if (obj != NULL) {
+#ifdef PLATFORM_PC
+        trials_woke(item, -2);
+        net_item_gone(item);
+#endif
         freeItem(item);
         if (sub->rad > 0.0) {
             obj->visrad = sub->rad * level_data->ene_visrad;
@@ -3777,6 +3994,10 @@ void (ProcessEnemyItem)(Item *item, f32 *ipos, f32 *idir) {
             }
         }
     }
+#ifdef PLATFORM_PC
+    trials_woke(item, idx >= 0 ? idx : -1);
+    net_item_gone(item);
+#endif
     freeItem(item);
 }
 
@@ -3805,7 +4026,7 @@ void ActivateSpecialTrigger(s32 id, s32 now) {
             if (act != NULL) {
                 act->triggerstate = 0x2F;
                 if (act->flags & 0x02000000) {
-                    sub = FindWobjWanim((s32)act);
+                    sub = FindWobjWanim((sptr)act);
                     act->ptriggerstate = 0x2F;
                     act->triggerstate = 0x2F;
                     act->flags |= 0x200000;
@@ -4248,7 +4469,10 @@ f32 (ItemCollSub)(Item* item, f32* startp, f32* endp, f32* colp, f32 rad, f32 hh
         mv[0] = (f32)(c[0] - startp[0]);
         mv[1] = 0.0f;
         mv[2] = (f32)(c[2] - startp[2]);
+#ifndef PLATFORM_PC /* the unit vector made the slide below up to 1 unit long each frame, whatever the walking speed:
+                       a jump around barrels, the bigger the higher the frame rate. The PC keeps the real step. */
         NormalVector2D(nv);
+#endif
         NormalVector2D(mv);
         if (dotXZ_(nv, mv) < 0.0f) {
             return -1.0f;
@@ -4501,6 +4725,10 @@ void (OpenChest)(Item *item, s32 *pp) {
     u32 flags;
 
     info = item->info;
+#ifdef PLATFORM_PC
+    trials_opened(item);
+    item->data.container.index = (s16)net_chest_index(item->data.container.index);
+#endif
     if (item->data.container.index >= 0) {
         entry = &WorldInfo.iteminfo[item->data.container.index];
     } else {
@@ -4564,6 +4792,9 @@ void (OpenChest)(Item *item, s32 *pp) {
             child->opener = pp != NULL ? *pp : -1;
         }
     }
+#ifdef PLATFORM_PC
+    net_chest_child(item, child);
+#endif
     switch (entry->type) {
     case 1:
         switch (entry->info.subtype) {
@@ -4605,6 +4836,57 @@ static inline void ExpireItem(Item *item, s32 time)
     item->active |= 0x100;
 }
 
+#ifdef PLATFORM_PC
+/* online: a hero of another PC took a coin of the secret level */
+void pc_secret_coin(void) {
+    if (CurWorld == 12 && PlayersGiveSecretCoin() != 0) {
+        ScrollMessageBox(-1, FindScrollMessage(0, "AllCoins"), 0, AudioSecretChar());
+        WaveComplete = 1;
+        WaveTimer = 1.0f;
+    }
+}
+#endif
+
+#ifdef PLATFORM_PC
+/* Junk lies in the levels, comes out of barrels and brown chests, and is what a strong blast leaves of a treasure
+   (DamageItem, which gives it a value below 0). In the level files its value is 10, and no other treasure is called so. */
+s32 pc_item_gold(Item *item) {
+    iteminfo *def = item->info;
+    s32 value = item->data.powerup.value;
+
+    if (CurWorld == 12) {
+        return value;   /* the coins of the secret levels */
+    }
+    if (def->type == 2) {
+        s32 idx = item->data.container.index;
+        def = idx >= 0 ? &WorldInfo.iteminfo[idx] : NULL;
+    }
+    if (trials_on(TR_JUNK)) {
+        return -JUNK_GOLD;   /* also what a chest of gold holds */
+    }
+    if (value < 0 || (value == 10 && def != NULL && strncmp(def->info.desc, "TREAS_JUNK", 10) == 0)) {
+        return -JUNK_GOLD;
+    }
+    return value;
+}
+
+/* It is only the finder's loss, whatever Shared Loot and Coop Scaling do with gold */
+void achieve_junk(int num);   /* port/host/achieve.c */
+void achieve_spoiled(int num, const f32 *at, int treasure);
+static void pc_take_junk(Player *pp) {
+    s32 cost = JUNK_GOLD * trials_junk();
+    s32 lost = pp->gold < cost ? pp->gold : cost;
+
+    achieve_junk(pp->index);
+    if (lost < 0) {
+        lost = 0;
+    }
+    pp->gold -= lost;
+    AudioJunk(pp->index);
+    add_got_it(pp->index, 1, lost > 0 ? -lost : -JUNK_NOTHING);
+}
+#endif
+
 /* Pick up the item PlayerItemCollision queued in pp->speech_req (called from
  * do_players, player.c).  Dispatches on info->info.subtype, then reparents a
  * chest's item under ItemRootNode. */
@@ -4633,16 +4915,39 @@ process_item:
     switch ((it = &ev->info)->subtype) {
     case 1: {
         s32 amount = item->data.powerup.value;
+#ifdef PLATFORM_PC
+        if (pc_item_gold(item) < 0) {
+            pc_take_junk(pp);
+            ret = 1;
+            break;
+        }
+        if (!tm_own_gold(item)) {
+            amount = rewards_gold(pp->index, coop_split_gold(pp->index, amount));
+        }
+#endif
         PlayerGiveGold(pp->index, amount);
         {
+#ifdef PC_PTR8
+            pp->save.stats[pp->character].gold_found += amount;
+#else
             s32* row = (s32*)pp;
             row += pp->character * 7;
             row[777] += amount;
+#endif
         }
         AudioPickupGold(pp->index, item->data.powerup.value);
+#ifdef PLATFORM_PC
+        if (amount > 0 || item->data.powerup.value == 0) {   /* a full hero's part went to the others */
+            add_got_it(pp->index, it->subtype, amount);
+        }
+#else
         add_got_it(pp->index, it->subtype, item->data.powerup.value);
+#endif
         pp->speak_kind = 1;
         if (CurWorld == 12) {
+#ifdef PLATFORM_PC
+            net_coin_found();
+#endif
             if (PlayersGiveSecretCoin() != 0) {
                 s32 h = AudioSecretChar();
                 ScrollMessageBox(-1,
@@ -4655,6 +4960,9 @@ process_item:
             NewHelp(17, pp->index, (char*)pp->col_pos);
             op = item->opener;
             if (op >= 0 && op != pp->index)
+#ifdef PLATFORM_PC
+            if (!coop_shares_loot()) /* it was split: nothing was stolen */
+#endif
                 AudioPlayerStolen(op, pp->index);
         }
         ret = 1;
@@ -4775,6 +5083,13 @@ process_item:
         subtype = it->subtype;
         if (subtype == 9 && (flags220 & 0xF000) && (pp->flags & 0xF000))
             break;
+#ifdef PLATFORM_PC
+        /* Skorne's horns, mask and gauntlets: the levels' lists have them without an end, but the original only ever drops them
+         * from Skorne, for 240 s (boss.c). Random Items takes them from the lists, here or on an older host */
+        if (subtype == 9 && (flags220 & 0xF000) && data->duration < 0.0f) {
+            data->duration = 240.0f;
+        }
+#endif
         PlayerAddPowerup(pp, subtype, flags220,
                          (f32)data->value, data->duration);
         switch (it->subtype) {
@@ -4882,7 +5197,7 @@ process_item:
             ret = 0;
             break;
         }
-        for (i = 0; i < 4; i++)
+        for (i = 0; i < MAX_PLAYERS; i++)
             PlayerGiveRune(i, item->info->info.value);
         AudioPickupRune(pp->index);
         add_got_it(pp->index, it->subtype, item->data.powerup.value);
@@ -4891,7 +5206,7 @@ process_item:
         RuneItem = 0;
         count = 0;
         mask = 0;
-        for (i = 0; i < 4; i++) {
+        for (i = 0; i < MAX_PLAYERS; i++) {
             if (players[i].state != 0)
                 mask |= players[i].runes;
         }
@@ -4899,6 +5214,9 @@ process_item:
             if (mask & (1 << i))
                 count++;
         }
+#ifdef PLATFORM_PC
+        if (net_voice(pp->index, NET_VOICE_RUNES, count))
+#endif
         AudioNumRunesFound(count);
         ret = 1;
         break;
@@ -4989,6 +5307,19 @@ s32 PlayerItemCollision(Player *pp, Item *item) {
     pos[1] = item->objgrp.coll_pos[1];
     pos[2] = item->objgrp.coll_pos[2];
 
+#ifdef PLATFORM_PC
+    if (net_remote(pp->index)) {   /* online: what another PC's hero takes and opens is told by that PC */
+        switch (cmd->type) {
+        case 1:
+        case 8:
+            return 0;
+        case 2:
+            return !(item->action == 2 && item->data.container.contents != NULL);
+        case 7:
+            return 1;
+        }
+    }
+#endif
     switch (cmd->type) {
     case 1:
         if (item->data.powerup.nograb <= 0 && pp->speech_req == NULL) {
@@ -5002,13 +5333,30 @@ s32 PlayerItemCollision(Player *pp, Item *item) {
             if (cmd->info.subtype == 0x2F) {
                 int n = item->data.powerup.value;
 
+#ifdef PLATFORM_PC
+                if (pc_item_gold(item) < 0) {
+                    pc_take_junk(pp);
+                    ExpireItem(item, 8);
+                    net_gold_taken(item, pp->index);
+                    break;
+                }
+#endif
                 if (n >= 0x19) {
                     NewHelp(0x11, pp->index, pp->col_pos);
                 }
+#ifdef PLATFORM_PC
+                n = rewards_gold(pp->index, coop_split_gold(pp->index, n));
+#endif
                 PlayerGiveGold(pp->index, n);
                 AudioPickup(pp->index);
+#ifdef PLATFORM_PC
+                if (n > 0)
+#endif
                 add_got_it(pp->index, 1, n);
                 ExpireItem(item, 8);
+#ifdef PLATFORM_PC
+                net_gold_taken(item, pp->index);
+#endif
                 pp->save.stats[pp->character].gold_found += n;
             } else if (item->data.container.contents != NULL) {
                 result = 0;
@@ -5024,6 +5372,9 @@ s32 PlayerItemCollision(Player *pp, Item *item) {
                 if (item->data.container.index >= 0) {
                     OpenChest(item, &pp->index);
                 }
+#ifdef PLATFORM_PC
+                net_chest_opened(item, pp->index);
+#endif
             } else if (NewHelp(2, pp->index, pp->col_pos) == 0 && info->subtype == 0x30) {
                 NewHelp(0x17, pp->index, pp->col_pos);
             }
@@ -5056,6 +5407,9 @@ s32 PlayerItemCollision(Player *pp, Item *item) {
             } else if (use_key(pp)) {
                 item->active |= 1;
                 AudioDoor(pos, info->subtype);
+#ifdef PLATFORM_PC
+                net_door_opened(item, pp->index);
+#endif
             } else {
                 NewHelp(1, pp->index, item->objgrp.worldmat[3]);
                 result = 1;
@@ -5070,6 +5424,10 @@ s32 PlayerItemCollision(Player *pp, Item *item) {
             s32 mode = 2;
             s32 flags = cmd->info.properties | 0x80;
             f32 damage = item->data.trap.damage;
+#ifdef PLATFORM_PC
+            f32 before = pp->health;
+            s32 lethal = tm_trap(pp->index, flags, &damage);
+#endif
 
             if (type == 0 || type == 3 || type == 4) {
                 mode = 3;
@@ -5087,6 +5445,14 @@ s32 PlayerItemCollision(Player *pp, Item *item) {
             }
             AudioDamageTile(center, type);
             pp->fxhittime = 0.0333333333 * (item->activetime + 1) + Time;
+#ifdef PLATFORM_PC
+            if (lethal) {
+                tm_trap_hit(pp->index, before);
+                if (pp->fxhittime < Time + 1.0f) {
+                    pp->fxhittime = Time + 1.0f;
+                }
+            }
+#endif
             NewHelp(0x15, pp->index, pp->col_pos);
         }
         break;
@@ -5169,11 +5535,19 @@ s32 PlayerItemCollision(Player *pp, Item *item) {
             int kind = (u8)item->data.trigger.id;
 
             if (kind == 0xF0) {
+#ifdef PLATFORM_PC
+                if (item->playermask != 0) {
+                    if (!(item->active & 0x2000) && SumnerHintsActivate(pp->index)) {
+                        item->active |= 0x2000; /* 0x10 of playermask is player 5 here */
+                    }
+                } else {
+#else
                 if (item->playermask & 0xF) {
                     if (!(item->playermask & 0x10) && SumnerHintsActivate(pp->index)) {
                         item->playermask |= 0x10;
                     }
                 } else {
+#endif
                     item->playermask = 0;
                 }
             }
@@ -5441,16 +5815,16 @@ void DoEnemyPickupItems(void) {
 /* PS2/Xbox items.c statics ReplaceItemAtreeHeader(item, header) and
  * ReplaceItemAtree(item, list, desc) (Xbox PDB signatures; the PS2
  * DamageItem calls both). */
-static inline void ReplaceItemAtreeHeader(Item *item, s32 header) {
+static inline void ReplaceItemAtreeHeader(Item *item, sptr header) {
     if (item->atree.root != NULL) {
         AtreeDelete(&item->atree);
     }
-    item->atree.root = AtreeInit(header, &item->atree, 0, 0x800);
+    item->atree.root = AtreeInit((atreeheader *)header, &item->atree, 0, 0x800);
     MBNodeSetParent(item->atree.root->node, item->objgrp.node);
 }
 
 static inline void ReplaceItemAtree(Item *item, void *list, char *desc) {
-    s32 header = (s32)AtreeMatch(list, desc, 1);
+    sptr header = (sptr)AtreeMatch(list, desc, 1);
 
     ReplaceItemAtreeHeader(item, header);
 }
@@ -5533,6 +5907,17 @@ f32 (DamageItem)(Item *item, f32 damage, u32 dmgtype, s32 player) {
     f32 ipos[3];
     s32 show;
 
+#ifdef PLATFORM_PC
+    {   /* online: the PC of the hero who hits does this, and tells the others */
+        f32 done;
+        if (net_damage_item(item, damage, dmgtype, player, &done)) {
+            return done;
+        }
+        if (item->info->type == 3 && player >= 0) {
+            damage *= trials_hero_damage() * tm_gen_takes(item);
+        }
+    }
+#endif
     if (item->info->type == 3 && player >= 0) {
         f32 t = level_data->plevel;
 
@@ -5588,6 +5973,12 @@ f32 (DamageItem)(Item *item, f32 damage, u32 dmgtype, s32 player) {
     case 1:
         switch (data->subtype) {
         case 4:
+#ifdef PLATFORM_PC
+            if (hp == 0 && trials_on(TR_NO_MAGIC)) {   /* the bottle breaks, and that is all */
+                DeleteItemCopy(item, 1);
+                break;
+            }
+#endif
             if (hp == 0) {
                 start_magic(0.8f, -1, item->objgrp.attn_pos, item->info->info.properties, 0);
                 DeleteItemCopy(item, 1);
@@ -5595,6 +5986,11 @@ f32 (DamageItem)(Item *item, f32 damage, u32 dmgtype, s32 player) {
             break;
         case 3:
             if (hp == -2) {
+#ifdef PLATFORM_PC
+                if (item->data.powerup.value > 0) {
+                    achieve_spoiled(player, item->objgrp.worldmat[3], 0);
+                }
+#endif
                 if (item->health == 2) {
                     ReplaceItemAtree(item, powerup_anim, "BADMEAT");
                     item->data.powerup.value = -100;
@@ -5619,7 +6015,14 @@ f32 (DamageItem)(Item *item, f32 damage, u32 dmgtype, s32 player) {
                 StartFXMat(0x20, (u8 *)item->objgrp.worldmat);
                 StartFXMat(0x21, (u8 *)item->objgrp.worldmat);
                 ReplaceItemAtree(item, powerup_anim, "TREAS_JUNK");
+#ifdef PLATFORM_PC
+                if (pc_item_gold(item) >= 0) {
+                    achieve_spoiled(player, item->objgrp.worldmat[3], 1);
+                }
+                item->data.powerup.value = -JUNK_GOLD;
+#else
                 item->data.powerup.value = 10;
+#endif
             }
             break;
         case 2:
@@ -5688,7 +6091,7 @@ f32 (DamageItem)(Item *item, f32 damage, u32 dmgtype, s32 player) {
                 level = 3;
             }
             if (level != item->data.gen.strength) {
-                s32 anim;
+                sptr anim;
 
                 item->data.gen.strength = level;
                 if (level == 0) {
@@ -5709,7 +6112,7 @@ f32 (DamageItem)(Item *item, f32 damage, u32 dmgtype, s32 player) {
                         sprintf(tname, "GEN_%s%d", EnemyTypePrefix(item->data.gen.etype), item->data.gen.strength);
                     }
                 }
-                anim = (s32)AtreeMatchAnyHeader(tname, 1);
+                anim = (sptr)AtreeMatchAnyHeader(tname, 1);
                 if (anim != 0) {
                     ReplaceItemAtreeHeader(item, anim);
                 } else {
@@ -5817,7 +6220,7 @@ f32 (DamageItem)(Item *item, f32 damage, u32 dmgtype, s32 player) {
 
                 hp = 1;
                 for (p = item; p != NULL; p = p->data.trigger.next) {
-                    p->playermask |= 0xF;
+                    p->playermask |= (1 << MAX_PLAYERS) - 1;
                 }
             }
         }
@@ -5835,7 +6238,7 @@ f32 (DamageItem)(Item *item, f32 damage, u32 dmgtype, s32 player) {
 }
 
 
-static inline void RestoreObj(Item *o, s32 anim) {
+static inline void RestoreObj(Item *o, sptr anim) {
     ReplaceItemAtreeHeader(o, anim);
     o->action = 0;
     o->daction = 0;
@@ -5999,10 +6402,10 @@ void HealItem(Item *item, Player *pp, f32 frac) {
         if (m == 1) {
             if (cnt >= 50) {
                 if (item->active != 0) {
-                    s32 r;
+                    sptr r;
 
                     sprintf(tbuf, "%s_D", info->info.desc);
-                    r = (s32)AtreeMatchAnyHeader(tbuf, 0);
+                    r = (sptr)AtreeMatchAnyHeader(tbuf, 0);
                     if (r != 0) {
                         RestoreObj(item, r);
                     } else {
@@ -6050,7 +6453,7 @@ void do_items(void) {
         if (powerup_anim != NULL) {
             DoTexMods(powerup_anim);
         }
-        for (i = 0; i < 4; i++) {
+        for (i = 0; i < MAX_PLAYERS; i++) {
             DoPlayerTexMods(i);
         }
         DoSpecialTexmods();
@@ -6094,6 +6497,30 @@ Item *player_collis_trans(Player *p_ptr) {
 }
 
 
+#ifdef PLATFORM_PC
+/* online the exits HideExits shuts are only put away, for pc_tower_follow (tower.c): the host may have them open */
+static struct { Item *item; mbnode *node; atree tree; s32 active; } pc_shut_exits[64];
+static s32 pc_num_shut;
+void pc_show_exits(void) {
+    char name[32];
+    worldobj *w;
+    while (pc_num_shut > 0) {
+        Item *p = pc_shut_exits[--pc_num_shut].item;
+        if (p->objgrp.node != NULL) {
+            MBRemoveNode(p->objgrp.node, 0);
+        }
+        p->objgrp.node = pc_shut_exits[pc_num_shut].node;
+        p->atree = pc_shut_exits[pc_num_shut].tree;
+        p->active = pc_shut_exits[pc_num_shut].active;
+        MBTreeClearFlags(p->objgrp.node, 2, 0);
+        sprintf(name, "L1NSNC%c%d_ACTIVE", (p->data.exit.wave >> 8) + 0x40, (p->data.exit.wave & 0xFF) + 1);
+        if ((w = FindWorldObject(name)) != NULL) {
+            MBTreeClearFlags(w->nodeptr, 2, 0);
+        }
+    }
+}
+#endif
+
 void HideExits(void) {
     s32 waves[14];
     char tbuf[32];
@@ -6106,26 +6533,44 @@ void HideExits(void) {
     s32 k;
     s32 hi;
     s32 doit;
-    s32 val;
+    sptr val;
     worldobj *res;
 
     for (i = 0; i < 14; i++) {
         waves[i] = 0;
     }
-    for (j = 0; j < 4; j++) {
+    for (j = 0; j < MAX_PLAYERS; j++) {
         p = &players[j];
+#ifdef PLATFORM_PC
+        if (j != pc_leader()) {
+            continue;
+        }
+#endif
         if (p->state != 0) {
             for (i = 0; i < 14; i++) {
                 waves[i] |= PlayerWaves(p, i);
             }
         }
     }
+#ifdef PLATFORM_PC
+    pc_num_shut = 0;
+    if (net_progress() != NULL) {   /* online: the host's */
+        for (i = 0; i < 14; i++) {
+            waves[i] = net_progress()->waves[i];
+        }
+    }
+#endif
     for (k = 0; k < NumItems; k++) {
         doit = 0;
         obj = &Items[k];
         if (obj->active == -1 || obj->info->type != 9) {
             continue;
         }
+#ifdef PLATFORM_PC
+        if (trials_portal(obj)) {
+            continue;
+        }
+#endif
         hi = obj->data.exit.wave >> 8;
         lo = obj->data.exit.wave & 0xFF;
         if (DemoMode != 0) {
@@ -6175,8 +6620,19 @@ void HideExits(void) {
             }
         }
         if (doit) {
-            val = (s32)obj->objgrp.node->parent;
+            val = (sptr)obj->objgrp.node->parent;
             CopyMat4((f32 *)obj->objgrp.node, (f32 *)tmat);
+#ifdef PLATFORM_PC
+            if (net_on() && pc_num_shut < 64) {   /* (also a guest's who is here before the host: net_game.c take_tower) */
+                pc_shut_exits[pc_num_shut].item = obj;
+                pc_shut_exits[pc_num_shut].node = obj->objgrp.node;
+                pc_shut_exits[pc_num_shut].tree = obj->atree;
+                pc_shut_exits[pc_num_shut++].active = obj->active;
+                MBTreeSetFlags(obj->objgrp.node, 2, 0);
+                obj->atree.root = NULL;
+                obj->objgrp.node = NULL;
+            }
+#endif
             if (obj->atree.root != NULL) {
                 AtreeDelete(&obj->atree);
                 obj->atree.root = NULL;
@@ -6185,7 +6641,7 @@ void HideExits(void) {
                 MBRemoveNode(obj->objgrp.node, 0);
                 obj->objgrp.node = NULL;
             }
-            obj->objgrp.node = MBOX_NewObject("EXIT_OFF", tmat, val, 0);
+            obj->objgrp.node = MBOX_NewObject("EXIT_OFF", tmat, (void *)val, 0);
             obj->active = -0x8000;
             sprintf(tbuf, "L1NSNC%c%d_ACTIVE", hi + 0x40, lo + 1);
             if ((res = FindWorldObject(tbuf)) != NULL) {

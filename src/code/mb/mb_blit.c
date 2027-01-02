@@ -49,9 +49,30 @@ void mbInitControlPads(void);
 /* .bss */
 gcontrolpadmanager gPadManager;
 
+#ifdef PLATFORM_PC
+#include "../../../port/host/cols.h"
+#include "../../../port/host/recolor.h"
+#include "game/gamemode.h"
+extern s32 game_mode;
+extern "C" void gx_pc_prompt_player(int player);   /* port/sdk/gx.c */
+/* eight players' panels and columns take more pictures */
+#define MAX_BLITS 0x400
+#define PC_ITEM_PICTURES 100   /* ICON_BASE of port/host/items_pc.h */
+extern "C" int pc_blit_letter;
+int pc_blit_letter;   /* DrawBlit draws a letter (mb_font.c) */
+extern "C" int pc_letter_prompt;
+int pc_letter_prompt; /* ... which is this button picture (prompt_player), 0: none */
+extern "C" f32 pc_letter_box[4];
+f32 pc_letter_box[4]; /* its exact x, y, width and height where the width is set: a small letter needs more than whole steps */
+#define MAX_TEMP_BLITS 0x240   /* the item boxes of eight heroes (port/host/itembar.c): five pictures each */
+#else
+#define MAX_BLITS 0x180
+#define MAX_TEMP_BLITS 0x20
+#endif
+
 extern "C" {
-MBBlit BlitInstanceList[0x180];
-MBBlit TempBlitList[0x20];
+MBBlit BlitInstanceList[MAX_BLITS];
+MBBlit TempBlitList[MAX_TEMP_BLITS];
 MBBlitLetter TempQuadList[0x100];
 
 /* .rodata */
@@ -123,7 +144,11 @@ typedef struct BlitGsAlpha {
 } BlitGsAlpha;
 
 /* MWCC runtime float -> unsigned conversion (src/Runtime); no header declares it */
+#ifdef PLATFORM_PC /* one definition for the whole PC build (port/sdk/runtime.c) takes a double */
+s32 __cvt_fp2unsigned(f64 x);
+#else
 s32 __cvt_fp2unsigned(f32 x);
+#endif
 s32 pbTexLoaded(u32 model, u16 index, s32 mask); /* see pb_texture.h */
 
 /* .sdata */
@@ -465,7 +490,11 @@ static inline void SwapU16(u16 *a, u16 *b) {
 }
 /* Xbox MB_BLIT.OBJ MBInitBlit (0x23 bytes, static; no GC symbol: inlined). */
 static inline void MBInitBlit(MBBlit *blit) {
+#ifdef PLATFORM_PC
+    blit->flags = pc_cols_now();
+#else
     blit->flags = 0;
+#endif
     blit->prev = NULL;
     blit->next = NULL;
     blit->tex_idx = -1;
@@ -486,6 +515,9 @@ s32 MBBlitSetFlags(MBBlit *blit, s32 mask, s32 add) {
     old = blit->flags;
     mask = blit->flags & mask;
     mask |= add;
+#ifdef PLATFORM_PC
+    mask |= blit->flags & PC_COLS_MASK;
+#endif
     diff = mask ^ blit->flags;
     if (diff == 0) {
         return old;
@@ -512,12 +544,17 @@ MBBlit *MBNewTempBlit(s32 texidx, s32 x, s32 y, s32 w, s32 h) {
     MBBlit *blit;
     f32 f = 1.0f;
 
-    if (NumTempBlits >= 0x20) {
+    if (NumTempBlits >= MAX_TEMP_BLITS) {
         FatalErrorC(str_TooManyTempBlits, 0x800000);
     }
     NumTempBlits++;
     blit = &TempBlitList[NumTempBlits - 1];
     MBInitBlit(blit);
+#ifdef PLATFORM_PC
+    blit->recolor = 0;
+    /* the hero pick's and the shop's columns: a button there is the one on that player's own device */
+    blit->prompt_player = (game_mode == MG_SHOP || game_mode == MG_PLAYER_SELECT) && pc_cols_now() == PC_COLS_SCREEN && x >= 0 ? x / 128 + 1 : 0;
+#endif
     MBBlitSetTex(blit, texidx, 0);
     MBBlitSetPosCopy(blit, x, y, f);
     MBBlitSetSize(blit, w, h);
@@ -547,10 +584,16 @@ MBBlit *MBOX_NewBlit(const char *name, s32 x, s32 y) {
     return MBNewBlit(0, MBOX_FindTexture_Err(name, 0, 1), x, y, -1, -1);
 }
 
+#ifdef PLATFORM_PC
+s32 pc_blits_age;   /* counts up when all blits go: a pointer from before then is another picture's by now */
+#endif
 void MBInitBlits(s32 create) {
     memset(BlitInstanceList, 0, sizeof(BlitInstanceList));
     BlitInstanceList[0].tex_idx = -1;
     NumBlitInsts = 0;
+#ifdef PLATFORM_PC
+    pc_blits_age++;
+#endif
     if (create != 0) {
         MBBlitFirstNode = MBNewBlitNode(NULL);
         MBBlitFirstNode->flags |= 4;
@@ -582,7 +625,7 @@ static inline MBBlit *MBCreateBlit(void) {
             break;
         }
     }
-    if (i >= 0x17F) {
+    if (i >= MAX_BLITS - 1) {
         FatalErrorC(str_TooManyBlits, 0x800000);
         return NULL;
     }
@@ -591,6 +634,10 @@ static inline MBBlit *MBCreateBlit(void) {
     }
     blit = &BlitInstanceList[i];
     MBInitBlit(blit);
+#ifdef PLATFORM_PC
+    blit->recolor = 0;
+    blit->prompt_player = 0;
+#endif
     return blit;
 }
 void MBBlitOrder(MBBlit *first, MBBlit *second) {
@@ -705,7 +752,11 @@ s32 MBDrawBlits(mbnode *node) {
     f32 q;
     s32 i;
 
+#ifdef PLATFORM_PC
+    if (node->data.blit == NULL && node != MBBlitLastNode && node != MBBlitDefaultNode) {
+#else
     if (node->data.blit == NULL && node != MBBlitLastNode) {
+#endif
         return 0;
     }
     blit_lasttex = -1;
@@ -723,14 +774,39 @@ s32 MBDrawBlits(mbnode *node) {
             DrawBlit(blit);
         }
     }
+#ifdef PLATFORM_PC
+    if (node == MBBlitDefaultNode) {   /* before the text, so its thin strokes lie whole on a dark window */
+        for (i = 0; i < NumTempQuads; i++) {
+            if (TempQuadList[i].tex_idx == PC_QUAD_UNDER_TEXT) {
+                DrawBlitFlatQuad(&TempQuadList[i]);
+            }
+        }
+        for (i = 0; i < NumTempBlits; i++) {   /* so are the item boxes: their words are on them */
+            if (TempBlitList[i].prompt_player >= PC_ITEM_PICTURES) {
+                DrawBlit(&TempBlitList[i]);
+            }
+        }
+        gx_pc_prompt_player(0);
+    }
+#endif
     if (node == MBBlitLastNode) {
         for (i = 0; i < NumTempQuads; i++) {
+#ifdef PLATFORM_PC
+            if (TempQuadList[i].tex_idx == PC_QUAD_UNDER_TEXT) {
+                continue;
+            }
+#endif
             DrawBlitFlatQuad(&TempQuadList[i]);
         }
         DidTempQuads = 1;
     }
     if (node == MBBlitLastNode) {
         for (i = 0; i < NumTempBlits; i++) {
+#ifdef PLATFORM_PC
+            if (TempBlitList[i].prompt_player >= PC_ITEM_PICTURES) {
+                continue;
+            }
+#endif
             DrawBlit(&TempBlitList[i]);
         }
         DidTempBlits = 1;
@@ -760,7 +836,13 @@ void MBStartBlits(void) {
 /* Dolphin SDK GXSetChanMatColor(GXChannelID, GXColor) takes the colour by
  * value; the callers here pass the address of their own copy (see the
  * include block above). */
+#ifdef PLATFORM_PC
+/* PC: the colour goes by address to a function that takes it so (port/sdk/gx.c) */
+extern "C" void pc_GXSetChanMatColorPtr(GXChannelID chan, GXColor *mat_color);
+#define GXSetChanMatColor pc_GXSetChanMatColorPtr
+#else
 void GXSetChanMatColor(GXChannelID chan, GXColor *mat_color);
+#endif
 
 void DrawBlitFlatQuad(void *quad) {
     MBBlitLetter *o = (MBBlitLetter *)quad;
@@ -779,6 +861,9 @@ void DrawBlitFlatQuad(void *quad) {
     u8 gr;
     f32 y1, z, x0, y0, x1;
 
+#ifdef PLATFORM_PC
+    pbBlitSetDrawRegs(0, 0, 0);   /* see-through quads: the blending is not left over from whatever was drawn before */
+#endif
     SetMultiPassTextureParams(3);
     SetCullMode(0);
     SetPerspectiveMode(0);
@@ -790,6 +875,9 @@ void DrawBlitFlatQuad(void *quad) {
     x1 = (f32)((o->x + o->width) * 2) / (f32)g->blit_p->screen_width - 1.0f;
     y0 = 1.0f - (f32)(o->y * 2) / (f32)g->blit_p->screen_height;
     y1 = 1.0f - (f32)((o->y + o->height) * 2) / (f32)g->blit_p->screen_height;
+#ifdef PLATFORM_PC
+    pc_cols_place(o->flags, 1, &x0, &y0, &x1, &y1);
+#endif
     z = (f32)(o->z * 2) / (f32)g->frame_p->zmax - 1.0f;
     BotLeft[0] = x0;
     BotLeft[1] = y1;
@@ -871,13 +959,23 @@ void DrawBlit(MBBlit* blit) {
     /* Reads window->model_p->info[modelIndex].unready; that typed form
      * changes DrawBlit's code (with or without these two locals). */
     modelTable = (u8*)pbg_p->model_p;
+#ifdef PC_PTR8
+    if (pbg_p->model_p->info[modelIndex].unready != 0) {
+#else
     if (*(s32*)((modelRecord = modelTable + modelIndex * 16) + 16) != 0) {
+#endif
         return;
     }
 
     flags = blit->flags;
     drawMode = pbg_p->texture_p->mip_k;
     pbBlitSetTexture(texture);
+#ifdef PLATFORM_PC
+    gx_pc_prompt_player(pc_blit_letter ? pc_letter_prompt : blit->prompt_player);
+    if (!pc_blit_letter && blit->recolor > 3 && recolor_bind(texture, blit->recolor, 0)) {
+        blit_lasttex = -1; /* the next one is not to think that `texture` itself is bound */
+    }
+#endif
     pbBlitSetDrawRegs(flags, 0, drawMode);
 
     left = blit->x + pbg_p->blit_p->screen_left;
@@ -905,6 +1003,15 @@ void DrawBlit(MBBlit* blit) {
              (f32)pbg_p->blit_p->screen_height;
     y1 = 1.0f - (f32)((blit->y + blit->height) * 2) /
              (f32)pbg_p->blit_p->screen_height;
+#ifdef PLATFORM_PC
+    if (pc_blit_letter && pc_letter_box[2] > 0) {
+        x0 = pc_letter_box[0] * 2 / (f32)pbg_p->blit_p->screen_width - 1.0f;
+        x1 = x0 + pc_letter_box[2] * 2 / (f32)pbg_p->blit_p->screen_width;
+        y0 = 1.0f - pc_letter_box[1] * 2 / (f32)pbg_p->blit_p->screen_height;
+        y1 = y0 - pc_letter_box[3] * 2 / (f32)pbg_p->blit_p->screen_height;
+    }
+    pc_cols_place(flags, pc_blit_letter, &x0, &y0, &x1, &y1);
+#endif
     z = (f32)(blit->z * 2) /
             (f32)pbg_p->frame_p->zmax - 1.0f;
     TopRight[0] = x1;

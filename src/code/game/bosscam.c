@@ -11,6 +11,10 @@
 #include "code/mb/mb_window.h"
 #include "code/mb/mb_blit.h"
 #include "code/game/newcam.h"
+#ifdef PLATFORM_PC
+#include "../../../port/host/party.h"
+#include "code/game/enemy.h"
+#endif
 #include "code/game/gauntworld.h"
 #include "code/game/items.h"
 #include "code/game/sfx.h"
@@ -54,6 +58,9 @@ s32 BORDER_HT = 48;
 /* .sbss 0x803443A8..0x803443D8, allocated in reverse order of definition */
 f32 *BossCam;
 bosscam_data *BossCamData;
+#ifndef offsetof
+#define offsetof(type, memb) ((u32) & ((type*)0)->memb)
+#endif
 s32 pvd_mask;
 s32 pvd_minplane;
 worldobj *trig_cam_wobj;
@@ -141,12 +148,136 @@ static inline f32 LimitCamVal(f32 *vel, s32 isang, f32 curval, f32 destval, f32 
     return LimitCamVal2(vel, isang, curval, destval, -maxvel, maxvel, accel, slowstart);
 }
 
+#ifdef PLATFORM_PC
+/* The boss camera's limits follow the real picture, not its 4:3 part: how far heroes can walk to the sides, and when
+ * the camera backs off. Each PC holds its own heroes by its own picture; the others' heroes only make it back off. */
+static f32 pc_boss_half_width(void) {   /* tan of half the picture's horizontal angle */
+    return MboxWinPtr->hvam * gfx_wide_factor();
+}
+
+/* Calm boss camera. The Lich, the Genie and the Spider let the camera turn all the way round, and the original always
+ * turns it behind the heroes: running round the boss, or two heroes on different sides of it, kept it spinning. Here it
+ * keeps its direction, and turns only when the heroes have been behind the boss (seen from the camera) for 1.5 seconds:
+ * one slow turn that leaves them in front of it or beside it. The other bosses' cameras turn 12 to 40 degrees at most
+ * and stay as they were. */
+#define PC_CALM_MIN_YAW 1.5f       /* cameras that may turn this far to each side (radians) are kept calm */
+#define PC_CALM_BEHIND 1.92f       /* 110 degrees from the camera's side of the boss: behind it */
+#define PC_CALM_AFTER 0.7f         /* a turn leaves the heroes 40 degrees from the camera's side */
+#define PC_CALM_TOGETHER 0.5f      /* heroes on opposite sides (under this, 0 to 1) are no reason to turn */
+#define PC_CALM_WAIT 1.5f          /* seconds they have to be behind it */
+#define PC_CALM_SPEED 0.61f        /* 35 degrees a second at most */
+
+static struct {
+    s32 on, turning;
+    f32 yaw, wait;   /* the direction it keeps or turns to */
+} pc_calm;
+
+static f32 pc_wrap(f32 a) {
+    return a > 3.1415927f ? a - 6.2831853f : a <= -3.1415927f ? a + 6.2831853f : a;
+}
+
+/* sx, sz: the mean of the directions from the boss to the heroes, 0 to 1 long; dt: seconds */
+static f32 pc_calm_yaw(f32 yaw, f32 sx, f32 sz, f32 dt) {
+    f32 side, off;
+    if (!pc_calm.on) {
+        pc_calm.on = 1;
+        pc_calm.turning = 0;
+        pc_calm.wait = 0.0f;
+        pc_calm.yaw = yaw;
+    }
+    if (pc_calm.turning) {
+        if (__fabs(pc_wrap(pc_calm.yaw - yaw)) > 0.02f) {
+            return pc_calm.yaw;
+        }
+        pc_calm.turning = 0;
+        pc_calm.wait = 0.0f;
+    }
+    if (sx * sx + sz * sz < PC_CALM_TOGETHER * PC_CALM_TOGETHER) {
+        pc_calm.wait = 0.0f;
+        return pc_calm.yaw;
+    }
+    side = pc_wrap(atan2(sx, sz) + 3.1415927f);   /* the yaw that looks at the boss from the heroes' side */
+    off = pc_wrap(side - pc_calm.yaw);
+    if (__fabs(off) < PC_CALM_BEHIND) {
+        pc_calm.wait = 0.0f;
+    } else if ((pc_calm.wait += dt) >= PC_CALM_WAIT) {
+        pc_calm.turning = 1;
+        pc_calm.yaw = pc_wrap(off > 0.0f ? side - PC_CALM_AFTER : side + PC_CALM_AFTER);
+    }
+    return pc_calm.yaw;
+}
+
+static f32 pc_calm_heroes(f32 yaw, const f32 *boss) {
+    f32 sx = 0.0f, sz = 0.0f, x, z, r;
+    s32 i, n = 0;
+    for (i = 0; i < MAX_PLAYERS; i++) {
+        if (players[i].state == 1) {
+            x = players[i].pos[0] - boss[0];
+            z = players[i].pos[2] - boss[2];
+            r = sqrtf_inline(x * x + z * z);
+            r = r > 6.0f ? r : 6.0f;   /* right at the boss the direction says little */
+            sx += x / r;
+            sz += z / r;
+            n++;
+        }
+    }
+    if (n > 1) {
+        sx /= n;
+        sz /= n;
+    }
+    return pc_calm_yaw(yaw, sx, sz, SPF);
+}
+
+/* Open boss cameras. The heroes can't leave the picture the camera has at 0.85 of its farthest distance, and with the
+ * original distances that is a quarter to two thirds of the arena's floor for most bosses, seen from low down. These
+ * distances and the angle from far away show nearly all of it; worked out from the levels' floors and walls. Never
+ * closer or flatter than the disc's own values. Garm's camera already shows his whole arena. */
+#define PC_BOSS_ROOM 4.0f   /* the camera backs off while a hero is this much further from the picture's edge */
+
+static const struct pc_boss_view {
+    s32 type;
+    f32 mindist, maxdist, maxpitch;   /* maxpitch: the angle from maxdist, radians */
+} pc_boss_views[] = {
+    { E_DRAGON,  52.0f, 120.0f, 0.332f },
+    { E_CHIMERA, 70.0f, 190.0f, 0.436f },
+    { E_DJINN,   62.0f, 100.0f, 0.279f },
+    { E_DRIDER,  32.0f,  76.0f, 0.454f },
+    { E_PBOSS,   56.0f, 120.0f, 0.454f },
+    { E_YETI,    60.0f, 112.0f, 0.314f },
+    { E_WRAITH,  62.0f, 138.0f, 0.314f },
+    { E_LICH,    36.0f, 110.0f, 0.489f },
+    { E_SKORNE1, 68.0f, 112.0f, 0.314f },
+    { E_SKORNE2, 62.0f, 105.0f, 0.314f },
+};
+
+static struct pc_boss_view pc_boss_view(void) {
+    struct pc_boss_view v = { BossType, BossCamData->mindist, BossCamData->maxdist, BossCamData->maxpitch };
+    u32 i;
+    for (i = 0; i < sizeof(pc_boss_views) / sizeof(pc_boss_views[0]); i++) {
+        const struct pc_boss_view *o = &pc_boss_views[i];
+        if (o->type == v.type) {
+            v.mindist = o->mindist > v.mindist ? o->mindist : v.mindist;
+            v.maxdist = o->maxdist > v.maxdist ? o->maxdist : v.maxdist;
+            v.maxpitch = o->maxpitch > v.maxpitch ? o->maxpitch : v.maxpitch;
+        }
+    }
+    return v;
+}
+#define BCAM_MINDIST pc_view.mindist
+#define BCAM_MAXDIST pc_view.maxdist
+#define BCAM_MAXPITCH pc_view.maxpitch
+#else
+#define BCAM_MINDIST BossCamData->mindist
+#define BCAM_MAXDIST BossCamData->maxdist
+#define BCAM_MAXPITCH BossCamData->maxpitch
+#endif
+
 s32 TriggerCamUpdate(void) {
     f32* x;
     f32* y;
     f32* z;
     s32 i;
-    s32 h;
+    sptr h;
     f32 fx;
     f32 fy;
     f32 fz;
@@ -169,10 +300,10 @@ s32 TriggerCamUpdate(void) {
     Cam[0].mat[3][0] = fx;
     Cam[0].mat[3][1] = fy;
     Cam[0].mat[3][2] = fz;
-    h = (s32)MBNewTempBlit(TextureWhite, 0, 0, 0x200, BORDER_HT);
+    h = (sptr)MBNewTempBlit(TextureWhite, 0, 0, 0x200, BORDER_HT);
     MBBlitSetColor((MBBlit *)h, 0);
     MBBlitSetZ((MBBlit *)h, 0.5f);
-    h = (s32)MBNewTempBlit(TextureWhite, 0, 0x130, 0x200, 0x50);
+    h = (sptr)MBNewTempBlit(TextureWhite, 0, 0x130, 0x200, 0x50);
     MBBlitSetColor((MBBlit *)h, 0);
     MBBlitSetZ((MBBlit *)h, 0.5f);
     if (StopTime != 0) {
@@ -207,6 +338,13 @@ s32 TriggerCamUpdate(void) {
     }
     return trig_cam_active;
 }
+
+#ifdef PLATFORM_PC
+s32 pc_cutscene(void) {
+    s32 SumnerActive(void);
+    return game_mode == MG_PLAY && ((trig_cam_active != 0 && trig_cam_wait <= 0) || (CurWorld == 13 && SumnerActive() != 0));
+}
+#endif
 
 void TriggerCameraEnd(void) {
     trig_cam_wait = 0;
@@ -263,6 +401,11 @@ s32 CameraLimitPlayerDpos(s32 pidx, f32 *dpos, s32 slideok) {
             dpos[1] = dy;
         }
     } else if (newcam_mode == 2) {
+#ifdef PLATFORM_PC
+        if (party_leaves(pidx, dpos)) {
+            return 1; /* Party Cameras: this hero goes on with a window of their own */
+        }
+#endif
         result = StdCamLimitPlayerDpos((struct NcPlayer *)obj, dpos, slideok);
     } else {
         result = screen_limitation(*obj, dpos);
@@ -289,20 +432,31 @@ void CamLimitPlayerDpos(u8 *cam, u8 *pp, f32 *dpos, s32 slideok) {
     Camera *ccam = (Camera *)cam;
 
     if (new_camera_switch != 0) {
+#ifdef PLATFORM_PC
+        f32 angle = MboxWinPtr->hviewang;
+        MboxWinPtr->hviewang = 2.0 * atan(pc_boss_half_width());
+#endif
         CalcFrustrumNormals((NcVec3 *)(((u8 *)ccam) + 0xE0), (NcVec3 *)(((u8 *)ccam) + 0xA4), (NcPlane *)(((u8 *)ccam) + 64), *(f32 *)&ccam->c_mode);
+#ifdef PLATFORM_PC
+        MboxWinPtr->hviewang = angle;
+#endif
         NewCamLimitPlayerDpos((struct newcam *)cam, (struct NcPlayer *)pp, dpos, slideok);
         return;
     }
+#ifdef PC_PTR8
+    if (((struct newcam *)cam)->dist > ccam->value) {
+#else
     if (*(f32 *)&ccam->camobj > ccam->value) {
+#endif
         slideok = 0;
     }
     dist0 = 1.5 * ((Player *)pp)->col_height;
-    dist0 = PointInView((f32 *)(pp + 0x54), dist0, (f32 *)cam);
+    dist0 = PointInView((f32 *)(pp + offsetof(Player, col_pos)), dist0, (f32 *)cam);
 
     npos[0] = ((Player *)pp)->col_pos[0] + dpos[0];
-    npos[1] = *(f32 *)(pp + 0x54 + 4) + dpos[1];
-    npos[2] = *(f32 *)(pp + 0x54 + 8) + dpos[2];
-    radius1 = 1.5 * *(f32 *)(pp + 0x854);
+    npos[1] = *(f32 *)(pp + offsetof(Player, col_pos) + 4) + dpos[1];
+    npos[2] = *(f32 *)(pp + offsetof(Player, col_pos) + 8) + dpos[2];
+    radius1 = 1.5 * *(f32 *)(pp + offsetof(Player, col_height));
     dist = PointInView(npos, radius1, (f32 *)cam);
     if (!(dist < 0.0)) return;
     if (!(dist < dist0)) return;
@@ -315,7 +469,7 @@ void CamLimitPlayerDpos(u8 *cam, u8 *pp, f32 *dpos, s32 slideok) {
         dpos[2] = 0.0f;
     } else {
         if (flags == 0) return;
-        MulBodyVecMat4((f32 *)(pp + 0x54), viewpt, (f32 *)cam);
+        MulBodyVecMat4((f32 *)(pp + offsetof(Player, col_pos)), viewpt, (f32 *)cam);
         py = &piv_xpt[1];
         pz = &piv_xpt[2];
         dx = piv_xpt[0] - (v0 = viewpt[0]);
@@ -336,9 +490,9 @@ void CamLimitPlayerDpos(u8 *cam, u8 *pp, f32 *dpos, s32 slideok) {
         *py = v1 + dy;
         *pz = v2 + dz;
         MulVecMat4(piv_xpt, npos, (f32 *)cam);
-        dpos[0] = npos[0] - *(f32 *)(pp + 0x54);
-        dpos[1] = npos[1] - *(f32 *)(pp + 0x54 + 4);
-        dpos[2] = npos[2] - *(f32 *)(pp + 0x54 + 8);
+        dpos[0] = npos[0] - *(f32 *)(pp + offsetof(Player, col_pos));
+        dpos[1] = npos[1] - *(f32 *)(pp + offsetof(Player, col_pos) + 4);
+        dpos[2] = npos[2] - *(f32 *)(pp + offsetof(Player, col_pos) + 8);
     }
 }
 
@@ -361,12 +515,24 @@ f32 PointViewDist(f32 *pt, f32 rad) {
 
     dist = z - MboxWinPtr->frontclip - rad;
     CheckPlane(dist, 1, &best, &side, &mask);
+#ifdef PLATFORM_PC
+    f32 half = pc_boss_half_width(), hcos = 1.0f / sqrtf_inline(1.0f + half * half);
+
+    hplane = z * half;
+#else
     hplane = z * MboxWinPtr->hvam;
+#endif
     vplane = z * MboxWinPtr->vvam;
     x = pt[0];
+#ifdef PLATFORM_PC
+    dist = hcos * (x + hplane) - rad;
+    CheckPlane(dist, 0x10, &best, &side, &mask);
+    dist = hcos * (hplane - x) - rad;
+#else
     dist = MboxWinPtr->hcos * (x + hplane) - rad;
     CheckPlane(dist, 0x10, &best, &side, &mask);
     dist = MboxWinPtr->hcos * (hplane - x) - rad;
+#endif
     CheckPlane(dist, 0x20, &best, &side, &mask);
     y = pt[1];
     dist = MboxWinPtr->vcos * (y + vplane) - rad;
@@ -476,6 +642,11 @@ static inline f32 GetBossCamViewDist(f32 *cammat, f32 *bossattn, f32 bossrad) {
     f32 d;
 
     mindist = GetPlayerViewDist(cammat);
+#ifdef PLATFORM_PC
+    if (GoodWizard == 0 && mindist > 0.0f) {   /* below 0 a hero is really outside: that one stays as it is */
+        mindist = mindist > PC_BOSS_ROOM ? mindist - PC_BOSS_ROOM : 0.0f;
+    }
+#endif
     d = PointInView(bossattn, bossrad, cammat);
     if (d < mindist) {
         mindist = d;
@@ -514,11 +685,14 @@ void BossCamBossCalc(void) {
     f32 range;
     f32 diff;
     s32 i;
+#ifdef PLATFORM_PC
+    struct pc_boss_view pc_view = pc_boss_view();
+#endif
 
     start_of_stage = 0;
     snap = 0;
     bossmat = BossCritInst->initmat[0];
-    BossCam[0xDC / 4] = BossCamData->maxdist;
+    BossCam[0xDC / 4] = BCAM_MAXDIST;
     if (new_camera_switch != 0) {
         BossCam[0xDC / 4] *= BOSS_DIST_FACTOR;
     }
@@ -577,15 +751,28 @@ void BossCamBossCalc(void) {
         dir[1] = BossCam[0xA8 / 4] - pos[1];
         dir[2] = BossCam[0xAC / 4] - pos[2];
         dist = sqrtf_inline(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+#ifdef PLATFORM_PC
+        /* a jump is what the camera can't follow within a GameCube frame. Per frame here, above 30 fps the boss's own
+         * walk counted as one, and the camera swung round to it without any limit */
+        if (SPF > 0.0 && dist > CAMMAXDISTVEL * (SPF > 1.0f / 30.0f ? SPF : 1.0f / 30.0f) &&
+            (level != 1 || BossCamData->maxyaw < PC_CALM_MIN_YAW)) {
+            snap = level;
+        }
+#else
         if (SPF > 0.0 && dist > CAMMAXDISTVEL * SPF) {
             snap = level;
         }
+#endif
     } else {
         p = pos;
         pos[0] = BossCritInst->initpos[0] + off[0];
         pos[1] = BossCritInst->initpos[1] + off[1];
         pos[2] = BossCritInst->initpos[2] + off[2];
+#ifdef PLATFORM_PC
+        bossrad = BossCritInst->hdr != NULL ? BossCritInst->hdr->hht : 5.0f;   /* gone, and the heroes are still there: the boss rush */
+#else
         bossrad = BossCritInst->hdr->hht;
+#endif
     }
 
     if (BossCamData->flags & 0x20) {
@@ -667,6 +854,13 @@ void BossCamBossCalc(void) {
         }
     }
 
+#ifdef PLATFORM_PC
+    if (BossCameraMode != 0 && snap == 0 && GoodWizard == 0 && BossCamData->maxyaw >= PC_CALM_MIN_YAW) {
+        yaw = pc_calm_heroes(BossCam[0xEC / 4], p);
+    } else {
+        pc_calm.on = 0;
+    }
+#endif
     if (BossCameraMode == 0) {
         dir[0] = BossCam[0xA4 / 4] - MboxWinPtr->worldcammat.pos[0];
         dir[1] = BossCam[0xA8 / 4] - MboxWinPtr->worldcammat.pos[1];
@@ -679,7 +873,7 @@ void BossCamBossCalc(void) {
         f32 d;
 
         flags = BossCamData->flags & ~0x300;
-        farDist = BossCamData->maxdist;
+        farDist = BCAM_MAXDIST;
         BossCam[0x100 / 4] = GetBossCamViewDist(BossCam, p, bossrad);
         if (GoodWizard != 0) {
             farDist *= 2.0;
@@ -703,21 +897,21 @@ void BossCamBossCalc(void) {
             dist -= d - 2.5;
         }
         BossCamData->flags = flags;
-        dist = (dist < BossCamData->mindist) ? BossCamData->mindist
+        dist = (dist < BCAM_MINDIST) ? BCAM_MINDIST
                : (dist > 2.0 * farDist) ? 2.0 * farDist : dist;
     }
 
-    range = BossCamData->maxdist - BossCamData->mindist;
+    range = BCAM_MAXDIST - BCAM_MINDIST;
     diff = BossCam[0xF4 / 4] - dist;
     if (range > 0.01) {
-        BossCam[0xFC / 4] = (BossCam[0xF4 / 4] - BossCamData->mindist) / range;
+        BossCam[0xFC / 4] = (BossCam[0xF4 / 4] - BCAM_MINDIST) / range;
     } else {
         BossCam[0xFC / 4] = 1.0f;
     }
     BossCam[0xFC / 4] = (BossCam[0xFC / 4] < 0.0) ? 0.0
                              : (BossCam[0xFC / 4] > 1.0) ? 1.0 : BossCam[0xFC / 4];
     if (fabsf_inline(diff) < 10.0) {
-        pitch = BossCam[0xFC / 4] * (BossCamData->maxpitch - BossCamData->minpitch) +
+        pitch = BossCam[0xFC / 4] * (BCAM_MAXPITCH - BossCamData->minpitch) +
                 BossCamData->minpitch;
         pitch = -pitch;
     } else {
@@ -743,8 +937,17 @@ void BossCamBossCalc(void) {
                         0.31830988614222805 * (180.0 * pitch));
         }
     } else {
+#ifdef PLATFORM_PC
+        f32 speed = CAMMAXYAWVEL;
+        if (pc_calm.on) {
+            CAMMAXYAWVEL = PC_CALM_SPEED;
+        }
+#endif
         BossCamLimitAttn(pos);
         BossCamLimit(yaw, dist, pitch);
+#ifdef PLATFORM_PC
+        CAMMAXYAWVEL = speed;
+#endif
     }
 }
 
@@ -755,7 +958,7 @@ static inline f32 GetPlayerViewDistCopy(f32 *cam) {
     s32 i;
 
     minDist = 1e20f;
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         if (players[i].state == 1) {
             pt[0] = players[i].col_pos[0] + players[i].dpos[0];
             pt[1] = players[i].col_pos[1] + players[i].dpos[1];
@@ -958,7 +1161,7 @@ f32 GetPlayerViewDist(f32 *cammat) {
     Player *p;
 
     mindist = 1.0e20f;
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         p = (Player *)((u8 *)&players[i]);
         if (p->state == 1) {
             npos[0] = p->col_pos[0] + p->dpos[0];
@@ -979,7 +1182,7 @@ static inline void scaleVec(f32* v, f64 s) {
     v[2] *= s;
 }
 void GetBossAvgPos(f32* avgpos, f32* minp, f32* maxp, s32 mode, f32 n) {
-    f32* target = (f32*)((u8 *)BossCritInst + 0x4C);
+    f32* target = (f32*)((u8 *)BossCritInst + offsetof(Critter, attn_pos));
     f32 min[3];
     f32 max[3];
     s32 i;
@@ -1076,7 +1279,7 @@ f32 GetActualAvgVec(f32 *out, f32 *pos, s32 flag)
   best1 = 0.0f;
   best2 = 0.0f;
   count = 0;
-  for (i = -1; i < 4; i++)
+  for (i = -1; i < MAX_PLAYERS; i++)
   {
     if (i < 0)
     {
@@ -1084,28 +1287,28 @@ f32 GetActualAvgVec(f32 *out, f32 *pos, s32 flag)
       {
         continue;
       }
-      d[0] = pos[0] - (*((f32 *) ((u8 *)BossCritInst + 0x4C)));
-      d[1] = pos[1] - (*((f32 *) ((u8 *)BossCritInst + 0x50)));
-      d[2] = pos[2] - (*((f32 *) ((u8 *)BossCritInst + 0x54)));
+      d[0] = pos[0] - (*((f32 *) ((u8 *)BossCritInst + offsetof(Critter, attn_pos))));
+      d[1] = pos[1] - (*((f32 *) ((u8 *)BossCritInst + offsetof(Critter, attn_pos) + 4)));
+      d[2] = pos[2] - (*((f32 *) ((u8 *)BossCritInst + offsetof(Critter, attn_pos) + 8)));
     }
     else
     {
       pl = (u8 *)&players[i];
-      if ((*((s32 *) (pl + 0xE8))) != 1)
+      if ((*((s32 *) (pl + offsetof(Player, state)))) != 1)
       {
         continue;
       }
-      if ((*((s16 *) (pl + 0x964))) & 0x20)
+      if ((*((s16 *) (pl + offsetof(Player, hud_flags)))) & 0x20)
       {
-        d[0] = pos[0] - (*((f32 *) (pl + 0xDC)));
-        d[1] = pos[1] - (*((f32 *) (pl + 0xE0)));
-        d[2] = pos[2] - (*((f32 *) (pl + 0xE4)));
+        d[0] = pos[0] - (*((f32 *) (pl + offsetof(Player, saved_pos))));
+        d[1] = pos[1] - (*((f32 *) (pl + offsetof(Player, saved_pos) + 4)));
+        d[2] = pos[2] - (*((f32 *) (pl + offsetof(Player, saved_pos) + 8)));
       }
       else
       {
-        d[0] = pos[0] - (*((f32 *) (pl + 0x44)));
-        d[1] = pos[1] - (*((f32 *) (pl + 0x48)));
-        d[2] = pos[2] - (*((f32 *) (pl + 0x4C)));
+        d[0] = pos[0] - (*((f32 *) (pl + offsetof(Player, pos))));
+        d[1] = pos[1] - (*((f32 *) (pl + offsetof(Player, pos) + 4)));
+        d[2] = pos[2] - (*((f32 *) (pl + offsetof(Player, pos) + 8)));
       }
     }
     dist = NormalVector2D(d);
@@ -1187,9 +1390,21 @@ f32 GetActualAvgVec(f32 *out, f32 *pos, s32 flag)
 void BossCameraInit(void) {
     BossCam = (f32 *)BossCamera;
     BossCameraMode = 0;
+#ifdef PLATFORM_PC
+    pc_calm.on = 0;
+#endif
     CamReset((struct newcam *)BossCam);
     WindowScaleV = 1.0f;
     WindowScaleH = 1.0f;
+#ifdef PLATFORM_PC
+    /* online the host can leave while a trigger's camera shows something here: it must not go on in the next level,
+       where what it waits for is gone (the view stayed there and the level never started) */
+    if (trig_cam_active != 0) {
+        TriggerCameraEnd();
+        EnablePlayerControls();
+        trig_cam_active = 0;
+    }
+#endif
 }
 
 f32 LimitCamVal2(f32 *vel, s32 isang, f32 curval, f32 destval, f32 maxveln, f32 maxvelp, f32 accel, f32 slowstart) {

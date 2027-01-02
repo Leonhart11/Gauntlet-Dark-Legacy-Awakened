@@ -53,13 +53,90 @@ s32 font_count;
  * message.c. */
 static s32 mbfont_space[35];
 static s32 lock_font_count[8];
-static char textbuf[4096];
+#ifdef PLATFORM_PC
+#include "../../../port/host/cols.h"
+#include "game/gamemode.h"
+#define TEXTBUF_SIZE 16384
+#define MAX_MESSAGES 2000
+#else
+#define TEXTBUF_SIZE 4096
+#define MAX_MESSAGES 500
+#endif
+static char textbuf[TEXTBUF_SIZE];
 static s32 lock_textbuf_count[8];
-static MBTextMsg messages[500];
+static MBTextMsg messages[MAX_MESSAGES];
 static s32 lock_message_count[8];
 MBFont* fonts[35];
 
 s32 MBFontStringWidth(const char* ss);
+
+#ifdef PLATFORM_PC
+/* a button inside a text: this character and one that tells which (port/host/prompts.h) */
+#define PC_BUTTON_CHAR 1
+float prompt_char_wide(int c);
+int prompt_char_picture(int c);
+const char* prompt_start_text(int player);
+void gx_pc_prompt_player(int player);
+
+/* text drawn while pc_text_plain is set is what somebody typed: "*X" is no button picture there, "START" no button's name */
+int pc_text_plain;
+
+/* Such text is set in the menus' big letters, made small. They lack some signs of the keyboard: a few are put
+ * together from others, the rest come from the small font that has them all. Places are exact, not whole steps. */
+#define PLAIN_SPACE 13.0f          /* the gap between words, in the big letters' size */
+#define PLAIN_SMALL 1              /* the font with every sign */
+#define PLAIN_GROW 3.3f            /* its size against the big letters' */
+#define PLAIN_DROP 1.0f            /* and how much lower it stands */
+typedef struct PlainPart {
+    s32 font, c;
+    f32 x, y;
+} PlainPart;
+static s32 pc_plain_parts(s32 font, s32 c, PlainPart* out, f32* width) {
+    s32 n = 1;
+    out[0].font = out[1].font = font;
+    out[0].c = out[1].c = c;
+    out[0].x = out[0].y = out[1].x = out[1].y = 0;
+    *width = PLAIN_SPACE;
+    if (c == ' ') {
+        return 0;
+    }
+    switch (c) {
+    case ':':
+    case ';':
+        out[0].c = '.';
+        out[0].y = -13;
+        out[1].y = -3;
+        out[1].c = c == ':' ? '.' : ',';
+        n = 2;
+        break;
+    case '"':
+        out[0].c = out[1].c = '\'';
+        out[1].x = 7;
+        n = 2;
+        break;
+    }
+    if (out[0].c < fonts[font]->count && out[0].c != '~' && fonts[font]->cells[out[0].c].w != 0) {
+        *width = fonts[font]->cells[out[0].c].w + out[1].x;
+        return n;
+    }
+    out[0].font = PLAIN_SMALL;
+    out[0].c = c;
+    out[0].x = 0;
+    out[0].y = PLAIN_DROP;
+    if (c >= fonts[PLAIN_SMALL]->count) {
+        return 0;
+    }
+    *width = fonts[PLAIN_SMALL]->cells[c].w * PLAIN_GROW;
+    return *width > 0 ? 1 : 0;
+}
+f32 pc_plain_width(s32 font, s32 c, f32 scale) {
+    PlainPart part[2];
+    f32 w;
+    pc_plain_parts(font, c, part, &w);
+    return w * scale;
+}
+#define PC_TEXT_PLAIN 0x10000000   /* the message's flag for it */
+#endif
 
 s32 MBFontMsgSetAlpha(MBTextMsg* msg, u32 alpha) {
     u32 old = msg->color;
@@ -90,7 +167,16 @@ s32 MBFontStringWidth(const char* ss) {
     font = fonts[current_font_index];
     while (*p != 0) {
         c = *p;
+#ifdef PLATFORM_PC
+        if (c == PC_BUTTON_CHAR && !pc_text_plain && prompt_char_wide(p[1]) > 0.0f) {
+            width += (s32)(scaleX_sp * (font->height + 2) * prompt_char_wide(p[1]));
+            p += 2;
+            continue;
+        }
+        switch (pc_text_plain && c == '*' ? 0x100 : c) {
+#else
         switch (c) {
+#endif
         case '*':
             if (p[1] >= 'A' && p[1] <= 'Z') {
                 p++;
@@ -122,6 +208,47 @@ s32 MBFontStringWidth(const char* ss) {
     }
     return width;
 }
+
+#ifdef PLATFORM_PC
+extern int pc_blit_letter, pc_letter_prompt;
+extern f32 pc_letter_box[4];
+static void pc_render_plain(MBTextMsg* msg, MBBlitCell* ent) {
+    const u8* t;
+    f32 x = (f32)msg->x, w;
+    f32 kx = pbg->blit_p->scale_x, ky = pbg->blit_p->scale_y;
+    for (t = (const u8*)msg->text; *t != 0; t++) {
+        PlainPart part[2];
+        s32 n = pc_plain_parts(msg->font, *t, part, &w), i;
+        for (i = 0; i < n; i++) {
+            f32 grow = msg->xscale * (part[i].font == msg->font ? 1.0f : PLAIN_GROW);
+            memcpy(&ent->tex, &fonts[part[i].font]->cells[part[i].c].tex, 0x18);
+            pc_letter_box[0] = (x + part[i].x * msg->xscale) * kx;
+            pc_letter_box[1] = (msg->y + part[i].y * msg->xscale) * ky;
+            pc_letter_box[2] = ent->width * grow;
+            pc_letter_box[3] = ent->height * grow;
+            ent->x = (s16)pc_letter_box[0];
+            ent->y = (s16)pc_letter_box[1];
+            ent->depth = (s32)(32.0 * msg->z);
+            pc_blit_letter = 1;
+            DrawBlit((MBBlit*)ent);
+            pc_blit_letter = 0;
+        }
+        x += w * msg->xscale;
+    }
+    pc_letter_box[2] = 0;
+}
+#endif
+
+#ifdef PLATFORM_PC
+void pc_text_labels(void (*place)(MBTextMsg* msg)) {
+    s32 i;
+    for (i = 0; i < message_count; i++) {
+        if (messages[i].label != NULL) {
+            place(&messages[i]);
+        }
+    }
+}
+#endif
 
 void MBUnlockMessages(s32 level) {
     message_lock_level = level - 1;
@@ -190,6 +317,9 @@ void MBRenderText(void)
     s32 glyphValue;
     MBTextMsg* msg;
     u32 ch;
+#ifdef PLATFORM_PC
+    f32 left;
+#endif
 
     if (fonts_just_removed) {
         fonts_just_removed = 0;
@@ -230,15 +360,62 @@ void MBRenderText(void)
             }
             ent->color = msg->color;
             ent->flags = msg->flags;
+#ifdef PLATFORM_PC
+            ent->flags &= ~PC_TEXT_PLAIN;
+            if (msg->flags & PC_TEXT_PLAIN) {
+                pc_render_plain(msg, ent);
+                continue;
+            }
+#endif
             doClip = (1.0f != msg->xscale || 1.0 != msg->yscale) ? 1 : 0;
             spaceW = (s32)(msg->xspace * (f32)mbfont_space[t]);
+#ifdef PLATFORM_PC
+#endif
             text = (const u8*)msg->text;
             for (; (ch = *text) != 0; text++) {
                 y = baseY;
                 c = ch;
                 hb = -1;
                 extra = 0;
+#ifdef PLATFORM_PC
+                if (ch == PC_BUTTON_CHAR && prompt_char_wide(text[1]) > 0.0f) {
+                    f32 wide = prompt_char_wide(text[1]);
+                    s32 high = font->height + 4;
+                    text++;
+                    if (!(msg->flags & 0x4000) && button_x_tex > 0) {   /* the glow behind a text leaves it out */
+                        left = msg->fx + (x - msg->x);
+                        memcpy(pRec, (u8*)&font->cells['A' < font->count ? 'A' : 0].tex, 0x18);
+                        MBBlitSetTex((MBBlit *)ent, button_x_tex, 0);   /* any whole picture: the button's own takes its place */
+                        MBBlitSetSize((MBBlit *)ent, (s32)(high * wide), high);
+                        MBBlitSetCrop((MBBlit *)ent, 0.0f, 1.0f, 0.0f, 1.0f);
+                        ent->color = (msg->color & 0xFF000000) | 0x808080;
+                        ent->x = (s16)(s32)(0.5 + (f32)x * wg->blit_p->scale_x);
+                        ent->y = (s16)(s32)(0.5 + (y - 2 * msg->yscale) * wg->blit_p->scale_y);
+                        ent->depth = (s32)(32.0 * msg->z);
+                        if (doClip) {
+                            MBBlitScaleSize((MBBlit *)ent, clip[0], clip[1]);
+                        }
+                        if (msg->exact) {
+                            pc_letter_box[0] = left * wg->blit_p->scale_x;
+                            pc_letter_box[1] = (msg->fy - 2 * msg->yscale) * wg->blit_p->scale_y;
+                            pc_letter_box[2] = ent->width;
+                            pc_letter_box[3] = ent->height;
+                        }
+                        pc_blit_letter = 1;
+                        pc_letter_prompt = prompt_char_picture(text[0]);
+                        DrawBlit((MBBlit*)ent);
+                        pc_blit_letter = pc_letter_prompt = 0;
+                        pc_letter_box[2] = 0;
+                        gx_pc_prompt_player(0);
+                        ent->color = msg->color;
+                    }
+                    x += (s32)((font->height + 2) * wide * msg->xspace);
+                    continue;
+                }
+                if ((s32)ch == '*' && !(msg->flags & PC_TEXT_PLAIN)) {
+#else
                 if ((s32)ch == '*') {
+#endif
                     switch (text[1]) {
                     case 'X':
                         hb = button_x_tex;
@@ -327,6 +504,9 @@ void MBRenderText(void)
                         MBBlitSetTex((MBBlit *)ent, -1, extra);
                     }
                 }
+#ifdef PLATFORM_PC
+                left = msg->fx + (x - msg->x);   /* the letter's own place, for a text with an exact one */
+#endif
                 ent->x = (s16)(s32)(0.5 + (f32)x * wg->blit_p->scale_x);
                 ent->y = (s16)(s32)(0.5 + (f32)y * wg->blit_p->scale_y);
                 ent->depth = (s32)(32.0 * msg->z);
@@ -340,7 +520,24 @@ void MBRenderText(void)
                     ent->height += sy2;
                 }
                 x += (s32)((f32)glyph * msg->xspace);
+#ifdef PLATFORM_PC
+                if (msg->exact) {
+                    pc_letter_box[0] = left * wg->blit_p->scale_x;
+                    pc_letter_box[1] = (msg->fy + (y - baseY)) * wg->blit_p->scale_y;
+                    if (msg->flags & 0x4000) {
+                        pc_letter_box[0] -= sx;
+                        pc_letter_box[1] -= sy;
+                    }
+                    pc_letter_box[2] = ent->width;
+                    pc_letter_box[3] = ent->height;
+                }
+                pc_blit_letter = 1;   /* a letter has only the start of an MBBlit */
                 DrawBlit((MBBlit*)ent);
+                pc_blit_letter = 0;
+                pc_letter_box[2] = 0;
+#else
+                DrawBlit((MBBlit*)ent);
+#endif
                 if (hb > 0) {
                     ent->color = msg->color;
                 }
@@ -418,11 +615,11 @@ MBTextMsg* MBDrawSysText(s32 x, s32 y, char* str) {
     s32 len;
     MBTextMsg* e;
 
-    if (message_count >= 499) {
+    if (message_count >= MAX_MESSAGES - 1) {
         return NULL;
     }
     len = strlen(str) + 1;
-    if (textbuf_count + len >= 0xFFF) {
+    if (textbuf_count + len >= TEXTBUF_SIZE - 1) {
         return NULL;
     }
     if (x < 0) {
@@ -444,28 +641,115 @@ MBTextMsg* MBDrawSysText(s32 x, s32 y, char* str) {
     e->text = textbuf + textbuf_count;
     e->color = fontColor;
     e->flags = fontFlags;
+#ifdef PLATFORM_PC
+    e->exact = 0;
+    e->label = NULL;
+    e->flags |= pc_cols_now();
+#endif
     e->seq = -1;
     strcpy(e->text, str);
     textbuf_count += len;
     return e;
 }
 
+#ifdef PLATFORM_PC
+/* "START" in the game's text is a picture of the device's own button (prompts.c). In a column of the hero pick or the shop it
+   is that player's own device */
+static const char* pc_start_text(s32 x, const char* str) {
+    extern s32 game_mode;
+    s32 column = pc_cols_now() == PC_COLS_SCREEN && (game_mode == MG_PLAYER_SELECT || game_mode == MG_SHOP);
+    static char buf[256];
+    const char* name;
+    const char* p = strstr(str, "START");
+    char* d;
+    if (p == NULL || strlen(str) > 200 || (name = prompt_start_text(column ? (x < 0 ? -x : x) / 128 + 1 : 0)) == NULL) {
+        return str;
+    }
+    d = buf;
+    for (p = str; *p != 0;) {
+        if (strncmp(p, "START", 5) == 0 && (p == str || !isalpha((u8)p[-1])) && !isalpha((u8)p[5]) && d - buf < 200) {
+            strcpy(d, name);
+            d += strlen(name);
+            p += strncmp(p, "START BUTTON", 12) == 0 ? 12 : 5;
+            continue;
+        }
+        *d++ = *p++;
+    }
+    *d = 0;
+    return buf;
+}
+#endif
+
+#ifdef PLATFORM_PC
+/* how wide a centred line may be: the picture, which is 512 in 4:3 and more in widescreen; on the hero select screen and
+   in the shop the player's own column. 0: any width */
+static s32 pc_centre_room(void) {
+    float gfx_wide_factor(void);
+    extern s32 game_mode;
+    s32 cols = pc_cols_now();
+    if (pc_text_plain) {
+        return 0;
+    }
+    if (cols == 0) {
+        return (s32)(512.0f * gfx_wide_factor()) - 16;
+    }
+    return cols == PC_COLS_SCREEN && (game_mode == MG_PLAYER_SELECT || game_mode == MG_SHOP) ? 124 : 0;
+}
+#endif
+
+#ifdef PLATFORM_PC
+/* "LEON +1", a player in the online waiting room: the menus' letters have no +, so such a text is drawn as typed text is */
+static int pc_added_player(const char* s) {
+    const char* p;
+    if (current_font_index != 6) {
+        return 0;
+    }
+    for (p = strstr(s, " +"); p != NULL; p = strstr(p + 2, " +")) {
+        if (p[2] >= '1' && p[2] <= '9') {
+            return strchr(s, '*') == NULL && strchr(s, PC_BUTTON_CHAR) == NULL;
+        }
+    }
+    return 0;
+}
+#endif
+
 MBTextMsg* MBDrawText(s32 x, s32 y, const char* str) {
     s32 len;
     MBTextMsg* e;
+#ifdef PLATFORM_PC
+    f32 fit;
+    if (!pc_text_plain) {
+        str = pc_start_text(x, str);
+    }
+#endif
 
-    if (message_count >= 499) {
+    if (message_count >= MAX_MESSAGES - 1) {
         Errorf("TOO MANY DRAWTEXT MESSAGES: %d", message_count);
         return NULL;
     }
     len = strlen(str) + 1;
-    if (textbuf_count + len >= 0xFFF) {
+    if (textbuf_count + len >= TEXTBUF_SIZE - 1) {
         Errorf("TOO MANY DRAWTEXT CHARACTERS: %d", textbuf_count + len);
         return NULL;
     }
+#ifdef PLATFORM_PC
+    fit = 1.0f;
+    if (x < 0) {
+        s32 wide = MBFontStringWidth(str), room = pc_centre_room();
+        if (room > 0 && wide > room) {
+            fit = (f32)room / wide;
+            wide = room;
+            if (y >= 0) {
+                y += (s32)((1.0f - fit) * scaleY * fonts[current_font_index]->height / 2);
+            }
+        }
+        x = -x - (wide >> 1);
+    }
+#else
     if (x < 0) {
         x = -x - (MBFontStringWidth(str) >> 1);
     }
+#endif
     if (y < 0 || y >= 0x180) {
         return NULL;
     }
@@ -481,6 +765,18 @@ MBTextMsg* MBDrawText(s32 x, s32 y, const char* str) {
     e->text = textbuf + textbuf_count;
     e->color = fontColor;
     e->flags = fontFlags;
+#ifdef PLATFORM_PC
+    e->exact = 0;
+    e->label = NULL;
+    e->xscale *= fit;
+    e->yscale *= fit;
+    e->xspace *= fit;
+    e->yspace *= fit;
+    if (pc_text_plain || pc_added_player(str)) {
+        e->flags |= PC_TEXT_PLAIN;
+    }
+    e->flags |= pc_cols_now();
+#endif
     e->seq = -1;
     strcpy(e->text, str);
     textbuf_count += len;
@@ -489,6 +785,38 @@ MBTextMsg* MBDrawText(s32 x, s32 y, const char* str) {
 
 
 
+
+#ifdef PLATFORM_PC
+static void pc_mark_font(MBFontDef* font_info, s32 font_max, s32 blit_max) {
+    TEXDEF* tex;
+    MBGlyphDef* c;
+    /* the PC draws font pages from a sharpened 4x copy (port/host/gfx_gl.c) */
+    void gfx_mark_text_texture(const void* start, int bytes);
+    /* the font and the copies of it the menus draw with (glow, parchment, gargoyle burn-in) */
+    static const char* const variants[] = {"%s", "%s_GLOW", "%s_PARCH", "%sGAR0", "%sGAR1", "%sGAR2",
+                                           "%sGAR3", "%sGAR4", "%sGAR5"};
+    char vname[48];
+    s32 glyphs = 0, page, v, texidx, bytes;
+    for (c = font_info->glyphs; glyphs < font_max && c->code != 0; c++) {
+        glyphs++;
+    }
+    for (v = 0; v < (s32)(sizeof variants / sizeof variants[0]); v++) {
+        snprintf(vname, sizeof vname, variants[v], font_info->texname);
+        tex = NULL;
+        texidx = MBOX_FindTexture_Err(vname, &tex, 0);
+        if (tex == NULL) {
+            continue;
+        }
+        bytes = tex->Width * tex->Height * 2 + 1024;
+        for (page = 0; blit_max > 0 && page <= (v == 0 ? (glyphs - 1) / blit_max : 0); page++) {
+            MBRomTexture* rom = MBRomTexPtr(texidx + page);
+            if (rom != NULL && rom->data != NULL) {
+                gfx_mark_text_texture(rom->data, bytes);
+            }
+        }
+    }
+}
+#endif
 
 s32 MBNewFont(MBFontDef* font_info, s32 space, s32 font_max, s32 blit_max) {
     s32 i;
@@ -507,6 +835,9 @@ s32 MBNewFont(MBFontDef* font_info, s32 space, s32 font_max, s32 blit_max) {
     invwidth = 0.125f;
     tex = NULL;
     invheight = invwidth;
+#ifdef PLATFORM_PC
+    pc_mark_font(font_info, font_max, blit_max);
+#endif
     blit = MBNewBlit(0, MBOX_FindTexture_Err(font_info->texname, &tex, 1), 0, 0, -1, -1);
     if (blit == NULL) {
         FatalErrorC("MBNewFont: MBNewBlit failed", 0x800000);

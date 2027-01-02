@@ -68,8 +68,15 @@ s32 gMovieAllocCount;
 MoviePlayer* gMovieStreamState __attribute__((aligned(8)));
 
 /* .bss */
+#ifdef PLATFORM_PC
+extern "C" void pc_GXInitTexObjNativeEndian(GXTexObj* obj);   /* port/sdk/gx.c */
+#endif
 GXTexObj gMovieTexObj;
+#ifdef PC_PTR8
+DcsResp gMovieAudioCallback;
+#else
 char gMovieAudioCallback[0x18];
+#endif
 struct RingBuf;
 extern "C++" {
 void operator delete(void* p) throw();
@@ -155,7 +162,7 @@ static inline void ConvertRGB565Copy(u8* table, s32 count, VQDecoder* dec) {
     }
 }
 
-s32 VQDecodeDelta16(VQDecoder* dec, s32 unused1, u8* unused2, s32 mode, BmpHeader* fmt, u8* dst) {
+s32 VQDecodeDelta16(VQDecoder* dec, sptr unused1, u8* unused2, s32 mode, BmpHeader* fmt, u8* dst) {
     u8* mask;
     u8* table;
     u8* idx;
@@ -277,7 +284,7 @@ static inline void ConvertRGB565(u8* data, s32 count, VQDecoder* dec) {
     }
 }
 
-s32 VQDecodeFull16(VQDecoder* dec, s32 unused1, u8* unused2, s32 mode, BmpHeader* fmt, u8* dst) {
+s32 VQDecodeFull16(VQDecoder* dec, sptr unused1, u8* unused2, s32 mode, BmpHeader* fmt, u8* dst) {
     u8* table;
     u8* idx;
     s32 count;
@@ -393,7 +400,7 @@ static inline void ConvertEntry(VQDecoder* dec, u8* entry) {
     VQYCbCrToRGB(dec, entry + 9);
 }
 
-s32 VQDecodeDelta24(VQDecoder* dec, s32 unused1, u8* unused2, BmpHeader* fmt, u8* dst) {
+s32 VQDecodeDelta24(VQDecoder* dec, sptr unused1, u8* unused2, BmpHeader* fmt, u8* dst) {
     u8* row;
     s32 nbits;
     u8* mask;
@@ -468,7 +475,7 @@ s32 VQDecodeDelta24(VQDecoder* dec, s32 unused1, u8* unused2, BmpHeader* fmt, u8
 }
 
 
-s32 VQDecodeFull24(VQDecoder* dec, s32 unused1, u8* unused2, BmpHeader* fmt, u8* dst) {
+s32 VQDecodeFull24(VQDecoder* dec, sptr unused1, u8* unused2, BmpHeader* fmt, u8* dst) {
     u8* table;
     s32 stride;
     u8* idx;
@@ -533,7 +540,7 @@ s32 VQDecodeFull24(VQDecoder* dec, s32 unused1, u8* unused2, BmpHeader* fmt, u8*
     return 0;
 }
 
-s32 VQDecodeFrame(VQDecoder* dec, s32 flags, s32 srcFormat, u8* src, BmpHeader* fmt, u8* dst) {
+s32 VQDecodeFrame(VQDecoder* dec, s32 flags, sptr srcFormat, u8* src, BmpHeader* fmt, u8* dst) {
     u8 unpackScratch[8];
     s32 size;
     u8 compressed;
@@ -584,7 +591,7 @@ s32 VQDecodeFrame(VQDecoder* dec, s32 flags, s32 srcFormat, u8* src, BmpHeader* 
 /* DecodeAlt and SetFormatArgs take a second parameter they ignore: their
  * only callers (MoviePlayer::Update and ::Open) pass 0 in r5. */
 void VQCodec::DecodeAlt(VQDecodeArgs* args, s32 unused) {
-    s32 a = args->srcFormat;
+    sptr a = args->srcFormat;
     BmpHeader* b = args->dstFormat;
     u8* c = args->srcData;
     u8* d = args->dstData;
@@ -592,7 +599,7 @@ void VQCodec::DecodeAlt(VQDecodeArgs* args, s32 unused) {
 }
 
 void VQCodec::Decode(VQDecodeArgs* args) {
-    s32 a = args->srcFormat;
+    sptr a = args->srcFormat;
     BmpHeader* b = args->dstFormat;
     u8* c = args->srcData;
     u8* d = args->dstData;
@@ -601,8 +608,8 @@ void VQCodec::Decode(VQDecodeArgs* args) {
 
 
 void VQCodec::SetFormatArgs(VQSetFormatArgs *args, s32 unused) {
-    s32 b = args->dstFormat;
-    s32 a = args->srcFormat;
+    sptr b = args->dstFormat;
+    sptr a = args->srcFormat;
 
     SetFormat(a, (BmpHeader*)b);
 }
@@ -978,12 +985,18 @@ static inline void MovieFreeCopy(void *p) throw() {
     }
 }
 
-inline void *operator new[](unsigned long size) {
+#ifdef PLATFORM_PC /* C++ linkage, which CodeWarrior did not insist on */
+extern "C++" {
+#endif
+inline void *operator new[](size_t size) {
     void *p;
     gMovieAllocCount++;
     p = AllocHiMem(size);
     return p;
 }
+#ifdef PLATFORM_PC
+}
+#endif
 
 static inline void SetupMovieTexDraw(GXTexObj *t) {
     GXColor color;
@@ -1078,7 +1091,7 @@ public:
     /* 0x0C */ s32 readPos;
     /* 0x10 */ s32 blockSize;
     /* 0x14 */ u8 active;
-    void* operator new(unsigned long size) { return MovieAllocCopy3(size); }
+    void* operator new(size_t size) { return MovieAllocCopy3(size); }
     MovieAudioStateObj() {
         streamBuffer = aud_stream_set_buffer(0xC000);
         buffer = (u8*)MovieAllocCopy3(0xC000);
@@ -1208,7 +1221,7 @@ s32 MoviePlayer::Open(char* name) {
     MovieAudioState* lock;
 
     data = raw;
-    data += (0x20 - ((u32)data & 0x1F)) & 0x1F;
+    data += (0x20 - ((uptr)data & 0x1F)) & 0x1F;
     playTime = 0.0f;
     frameIndex = 0;
     if (fd != 0) {
@@ -1288,7 +1301,7 @@ s32 MoviePlayer::Open(char* name) {
     outFormat.masks[2] = 0x1F;
     outFormat.sizeImage = outFormat.width * outFormat.height * 2;
     outFormat.height = -outFormat.height;
-    decodeArgs.srcFormat = (s32)&fileFormat;
+    decodeArgs.srcFormat = (sptr)&fileFormat;
     decodeArgs.dstFormat = &outFormat;
     if (MovieValidateFrameFormat(&codec, &decodeArgs, 0) != 0) {
         return 0;
@@ -1303,7 +1316,11 @@ s32 MoviePlayer::Open(char* name) {
     return 1;
 }
 /* MWCC runtime float -> unsigned conversion (src/Runtime); no header declares it */
+#ifdef PLATFORM_PC /* port/sdk/runtime.c takes a double: a float argument would be read wrong on x86 */
+u32 __cvt_fp2unsigned(f64);
+#else
 u32 __cvt_fp2unsigned(f32);
+#endif
 bool MoviePlayer::Update(void* buf, f32 dt) {
     MovieChunk* e;
     Codec* c;
@@ -1333,7 +1350,7 @@ bool MoviePlayer::Update(void* buf, f32 dt) {
                 lock->pending -= aud_stream_put_buffer(lock->buffer, 0x6000);
                 lock->pending -= aud_stream_put_buffer(lock->buffer + 0x6000, 0x6000);
                 MovieServeAudio(lock);
-                aud_stream_play(volMusic, 0, 1, (DcsResp*)gMovieAudioCallback);
+                aud_stream_play(volMusic, 0, 1, (DcsResp*)&gMovieAudioCallback);
             }
         }
         firstUpdate = 0;
@@ -1384,8 +1401,30 @@ void MoviePlayer::Close() {
     fd = 0;
 }
 #include "gc/movie_delete_arr.h"
+#ifdef PLATFORM_PC
+extern "C" int pc_skip_movies(void); /* port/host/host.c: -nomovies */
+#include "../../port/host/net_game.h"
+extern "C" void DrawGlowText(f32 scale, s32 x, s32 y, char *text);
+extern "C" void pbWinSetup(void);
+extern "C" void MBRenderText(void);
+extern "C" void MBClearText(void);
+/* online: how many want to skip, over the picture. 1: the movie's own drawing has to be set up again */
+static s32 pc_movie_text(void) {
+    const char *text = net_movie_text();
+    if (text == 0) return 0;
+    MBClearText();
+    DrawGlowText(0.6f, -256, 344, (char *)text);
+    pbWinSetup();
+    MBRenderText();
+    MBClearText();
+    return 1;
+}
+#endif
 extern "C" void PlayVQMovie(char *name)
 {
+#ifdef PLATFORM_PC
+  if (pc_skip_movies() || !net_movie_begin(name)) return;
+#endif
   u8 unused[0x20];
   void *buf;
   void *mem;
@@ -1397,7 +1436,7 @@ extern "C" void PlayVQMovie(char *name)
   PADStatus *pads;
   s32 texHeight;
   u32 last;
-  PADStatus prev[4];
+  PADStatus prev[MAX_PLAYERS];
   f32 dt;
   gMovieStreamState = new MoviePlayer[1];
   gMovieStreamState->Open(name);
@@ -1406,6 +1445,9 @@ extern "C" void PlayVQMovie(char *name)
     gMovieStreamState->Close();
     delete[] gMovieStreamState;
     FreeHiMem();
+#ifdef PLATFORM_PC
+    net_movie_end();
+#endif
     return;
   }
   {
@@ -1432,9 +1474,14 @@ extern "C" void PlayVQMovie(char *name)
   buf = MovieAllocCopy2(size);
   memset(buf, 0, size);
   GXInitTexObj(&gMovieTexObj, buf, gMovieStreamState->fileFormat.width, texHeight, GX_TF_RGB565, GX_REPEAT, GX_REPEAT, GX_FALSE);
+#ifdef PLATFORM_PC
+  { /* the decoder writes the pixels as the CPU's own (little-endian) 16-bit words */
+    pc_GXInitTexObjNativeEndian(&gMovieTexObj);
+  }
+#endif
   SetupMovieTexDraw(&gMovieTexObj);
   pads = G3DGetPadStatusBuffer();
-  for (int i = 0; i < 4; i++)
+  for (int i = 0; i < MAX_PLAYERS; i++)
   {
     prev[i] = pads[i];
   }
@@ -1442,8 +1489,21 @@ extern "C" void PlayVQMovie(char *name)
   pbPulseTime();
   last = sSeconds;
   dt = 0.0f;
+#ifdef PLATFORM_PC
+  s32 pc_goes = 1;       /* 0: online, the start or the end is waited for: the picture stands still */
+  s32 pc_seen = 0;
+  while ((done < 3) && ((pc_goes = net_movie_frame()) == NET_MOVIE_WAITS || (pc_seen && net_movie_seen()) || gMovieStreamState->Update(buf, dt) ||
+                        (pc_seen = net_movie_seen()) != 0))
+#else
   while ((done < 3) && gMovieStreamState->Update(buf, dt))
+#endif
   {
+#ifdef PLATFORM_PC
+    if (pc_goes == NET_MOVIE_OVER && !done)
+    {
+      done = 1;
+    }
+#endif
     if (done)
     {
       ++done;
@@ -1454,10 +1514,13 @@ extern "C" void PlayVQMovie(char *name)
       gMsgBoxShown = 0;
     }
     sysResetService();
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < MAX_PLAYERS; i++)
     {
       if ((((pads[i].err == 0) && (prev[i].err == 0)) && (pads[i].button != 0)) && (prev[i].button == 0))
       {
+#ifdef PLATFORM_PC
+        if (!net_movie_press(i))
+#endif
         ++done;
         SetupMovieTexDraw(&gMovieTexObj);
       }
@@ -1473,8 +1536,17 @@ extern "C" void PlayVQMovie(char *name)
     MovieVertex(1.0f, 1.0f, -0.5f, 1.0f, 0.0f);
     MovieVertex(-1.0f, 1.0f, -0.5f, 0.0f, 0.0f);
     MovieVertex(-1.0f, -1.0f, -0.5f, 0.0f, ratio);
+#ifdef PLATFORM_PC
+    if (pc_movie_text())
+    {
+      SetupMovieTexDraw(&gMovieTexObj);
+    }
+#endif
     DEMODoneRender();
     GXSetZMode(GX_TRUE, GX_GEQUAL, GX_TRUE);
+#ifdef PLATFORM_PC
+    if (gMovieStreamState->audio != 0) /* none before the first picture */
+#endif
     MovieAudioUpdate(gMovieStreamState->audio);
     pbPulseTime();
     now = sSeconds;
@@ -1486,6 +1558,9 @@ extern "C" void PlayVQMovie(char *name)
   MovieFreeCopy(buf);
   delete[] gMovieStreamState;
   FreeHiMem();
+#ifdef PLATFORM_PC
+  net_movie_end();
+#endif
 }
 #pragma pop
 

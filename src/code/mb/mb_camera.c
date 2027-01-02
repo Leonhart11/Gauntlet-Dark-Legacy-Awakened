@@ -24,6 +24,12 @@
 #include "code/fakeps2/fakelib.h"
 #include "code/fakeps2/vucode.h"
 
+#ifdef PLATFORM_PC
+#include "game/mbnode.h"
+#include "code/mb/mb_model.h"
+#include "pc_seams.h"
+#endif
+
 #ifndef offsetof
 #define offsetof(type, memb) ((u32) & ((type*)0)->memb)
 #endif
@@ -200,6 +206,105 @@ int MBWorldSphereClip(f32* center_w, f32 radius)
     return 0;
 }
 
+#ifdef PLATFORM_PC
+/* MBWorldSphereVisible in no more than a 16:9 picture, for what makes the game harder the wider the picture is (generators) */
+int pc_visible_16_9(f32* center_w, f32 radius)
+{
+    PBWINDOW* w = pbg->cwin_p;
+    f32 v[4], t;
+
+    if (!MBWorldSphereVisible(center_w, radius)) {
+        return 0;
+    }
+    if (gfx_extra_wide() <= 1.0f || w->projection[0][0] <= 0.0f) {
+        return 1;
+    }
+    pbApplyMatrix(v, center_w, w->camera);
+    t = 4.0f / 3.0f / w->projection[0][0];
+    return __builtin_fabsf(v[0]) <= v[2] * t + radius * __builtin_sqrtf(1.0f + t * t);
+}
+
+/* What is drawn, and which particle effects keep running, for a node with this world matrix: like MBWorldSphereVisible, with
+ * a buffer around the view, so that a fire doesn't go out while part of it can still be seen at the edge. The original's
+ * test takes an object's radius without the node's scale. Game rules go on asking MBWorldSphereVisible. */
+int pc_near_view(f32* mat, f32 radius)
+{
+    PBWINDOW* w = pbg->cwin_p;
+    f32 v[4], scale = 1.0f, l;
+    int i;
+
+    for (i = 0; i < 12; i += 4) {
+        l = mat[i] * mat[i] + mat[i + 1] * mat[i + 1] + mat[i + 2] * mat[i + 2];
+        if (l > scale) scale = l;
+    }
+    pbApplyMatrix(v, mat + 12, w->camera);
+    radius = radius * __builtin_sqrtf(scale) + 5.0f + 0.15f * (v[2] > 0.0f ? v[2] : 0.0f);
+    return MBWorldSphereVisible(mat + 12, radius);
+}
+
+/* Is every corner of this object beside the picture or behind the camera? pc_near_view lets a wide border around the view through,
+ * for fires and all that hangs together with them; a solid object there costs as much as one in the middle and shows nothing.
+ * The box around its corners, against the same edges of the view as MBWorldSphereClip, with a little to spare. */
+int pc_out_of_sight(f32* mat, struct mbnode* node)
+{
+    PBWINDOW* w = pbg->cwin_p;
+    ROMOBJECT* o = node->data.romobj;
+    f32 mid[3], half[3], c[4], at[4], a[3][3], spare, d;
+    int i, k;
+
+    if (node->index == 0 || pbg->model_p->info[node->index >> 16].unready != 0 || o->SubObjCnt < 1 || !pc_object_box(o, mid, half)) {
+        return 0;
+    }
+    for (k = 0; k < 3; k++) {
+        at[k] = mid[0] * mat[k] + mid[1] * mat[4 + k] + mid[2] * mat[8 + k] + mat[12 + k];
+    }
+    at[3] = 1.0f;
+    pbApplyMatrix(c, at, w->camera);
+    for (i = 0; i < 3; i++) {   /* the box's three half sides, as the camera sees them */
+        f32* m = mat + i * 4;
+        for (k = 0; k < 3; k++) {
+            a[i][k] = half[i] * (m[0] * w->camera[0][k] + m[1] * w->camera[1][k] + m[2] * w->camera[2][k]);
+        }
+    }
+    spare = 0.25f + 0.01f * __builtin_fabsf(c[2]);
+    d = -c[2];
+    for (i = 0; i < 3; i++) d -= __builtin_fabsf(a[i][2]);
+    if (d > spare) return 1;
+#define BESIDE(axis, sine, cosine, side)                                                                          \
+    d = side c[axis] * cosine - c[2] * sine;                                                                      \
+    for (i = 0; i < 3; i++) d -= __builtin_fabsf(side a[i][axis] * cosine - a[i][2] * sine);                      \
+    if (d > spare) return 1;
+    BESIDE(0, w->hva_sin_x, w->hva_cos_x, +)
+    BESIDE(0, w->hva_sin_x, w->hva_cos_x, -)
+    BESIDE(1, w->hva_sin_y, w->hva_cos_y, +)
+    BESIDE(1, w->hva_sin_y, w->hva_cos_y, -)
+#undef BESIDE
+    return 0;
+}
+
+/* A window of Party Cameras shows the middle of a view that is as wide as the whole picture: what lies beside that middle
+ * (with the buffer of pc_near_view) need not be drawn. The view's own half width is in its projection. */
+int pc_outside_window(f32* mat, f32 radius)
+{
+    float gfx_sub_share(void);
+    PBWINDOW* w = pbg->cwin_p;
+    f32 v[4], scale = 1.0f, l, t, share = gfx_sub_share();
+    int i;
+
+    if (share <= 0.0f || w->projection[0][0] <= 0.0f) {
+        return 0;
+    }
+    for (i = 0; i < 12; i += 4) {
+        l = mat[i] * mat[i] + mat[i + 1] * mat[i + 1] + mat[i + 2] * mat[i + 2];
+        if (l > scale) scale = l;
+    }
+    pbApplyMatrix(v, mat + 12, w->camera);
+    radius = radius * __builtin_sqrtf(scale) + 5.0f + 0.15f * (v[2] > 0.0f ? v[2] : 0.0f);
+    t = share / w->projection[0][0];
+    return __builtin_fabsf(v[0]) > v[2] * t + radius * __builtin_sqrtf(1.0f + t * t);
+}
+#endif
+
 /* 0x800B582C - MBCameraUpdate : per-frame MB camera / projection setup. */
 void MBCameraUpdate(f32* pos, f32* uvs)
 {
@@ -287,3 +392,11 @@ void MBCameraUpdate(f32* pos, f32* uvs)
     view3[3][1] = view3[0][1] * y + view3[1][1] * x + view3[2][1] * z;
     view3[3][2] = view3[0][2] * y + view3[1][2] * x + view3[2][2] * z;
 }
+
+#ifdef PLATFORM_PC
+/* the 2D size MBWorldToScreen's results are in (controls.c mouse aiming) */
+void pc_screen_virtual(f32* w, f32* h) {
+    *w = (f32)pbg->frame_p->virtual_width;
+    *h = (f32)pbg->frame_p->virtual_height;
+}
+#endif

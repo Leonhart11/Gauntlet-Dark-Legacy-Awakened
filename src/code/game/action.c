@@ -23,6 +23,13 @@
 #include "code/game/gauntworld.h"
 #include "code/game/sfx.h"
 #include "code/game/controls.h"
+#ifdef PLATFORM_PC
+#include "../../../port/host/net_game.h"
+#include "../../../port/host/trials.h"
+#include "../../../port/host/coop.h"
+static u8 pc_strong_step[MAX_PLAYERS];
+#include "code/game/clock.h"
+#endif
 
 #ifndef offsetof
 #define offsetof(type, memb) ((u32) & ((type*)0)->memb)
@@ -404,6 +411,11 @@ enemy_action_type DoEnemyAction(Enemy *ep) {
         }
     }
     info->repeat = flag;
+#ifdef PLATFORM_PC
+    if (trials_enemy_speed() > 1.0f && info->transtime <= ATime) {
+        info->starttime -= SPF * (trials_enemy_speed() - 1.0f);   /* it began longer ago: the attack comes in half the time */
+    }
+#endif
     res = AnimateATree(model, file, mode);
     if (res != 0) {
         switch (state) {
@@ -484,12 +496,23 @@ enemy_action_type DoEnemyAction(Enemy *ep) {
  * PlayerAttackType of both), drives the atree animation (DoAnimateTree), sets
  * display-tree flags (MBTreeClearFlags / MBTreeSetFlags), and draws the anim
  * debug overlay. */
+#ifdef PLATFORM_PC
+f32 pc_anim_seen_frame(animinfo* info);   /* anim.c */
+#define SEEN_FRAME(a) pc_anim_seen_frame(a)
+#else
+#define SEEN_FRAME(a) (a)->frame
+#endif
+
 void DoPlayerAction(Player* pp)
 {
     int frame;
     s32 atkD;
     /* &pp->atree.animinfo; written with the field, the registers change */
+    #ifdef PC_PTR8
+    animinfo* atree = &pp->atree.animinfo;
+#else
     animinfo* atree = (animinfo*)((u8*)pp + 0x80);
+#endif
     char** action_names = PActionDesc;
     s32 daction;
     s32 seq;
@@ -666,6 +689,13 @@ void DoPlayerAction(Player* pp)
                 MBTreeClearFlags(pp->weaphold_node, 2, 0);
             }
         }
+#ifdef PLATFORM_PC
+        /* stopping while attacking: the weapon just left the hand, so the throw recovers first, as between two
+           standing throws; going straight into a new one shot twice within 0.15 s */
+        if (daction == P_THROW || daction == P_THROWQ) {
+            nextaction = P_THROW_RECOVER;
+        }
+#endif
         break;
     case P_STRAFE_ATKF2:
     case P_STRAFE_ATKB2:
@@ -682,6 +712,13 @@ void DoPlayerAction(Player* pp)
                 MBTreeClearFlags(pp->weaphold_node, 2, 0);
             }
         }
+#ifdef PLATFORM_PC
+        /* stopping while attacking: the weapon just left the hand, so the throw recovers first, as between two
+           standing throws; going straight into a new one shot twice within 0.15 s */
+        if (daction == P_THROW || daction == P_THROWQ) {
+            nextaction = P_THROW_RECOVER;
+        }
+#endif
         break;
     case P_STRAFE_ATKL:
     case P_STRAFE_ATKR:
@@ -698,6 +735,13 @@ void DoPlayerAction(Player* pp)
                 MBTreeClearFlags(pp->weaphold_node, 2, 0);
             }
         }
+#ifdef PLATFORM_PC
+        /* stopping while attacking: the weapon just left the hand, so the throw recovers first, as between two
+           standing throws; going straight into a new one shot twice within 0.15 s */
+        if (daction == P_THROW || daction == P_THROWQ) {
+            nextaction = P_THROW_RECOVER;
+        }
+#endif
         break;
     case P_STRAFE_ATKL2:
     case P_STRAFE_ATKR2:
@@ -714,6 +758,13 @@ void DoPlayerAction(Player* pp)
                 MBTreeClearFlags(pp->weaphold_node, 2, 0);
             }
         }
+#ifdef PLATFORM_PC
+        /* stopping while attacking: the weapon just left the hand, so the throw recovers first, as between two
+           standing throws; going straight into a new one shot twice within 0.15 s */
+        if (daction == P_THROW || daction == P_THROWQ) {
+            nextaction = P_THROW_RECOVER;
+        }
+#endif
         break;
     case P_PIVOTL:
     case P_PIVOTR:
@@ -814,7 +865,7 @@ void DoPlayerAction(Player* pp)
             } else {
                 nextaction = P_ATTACK_360;
             }
-        } else if (flags != 0 && atree->frame <= 2.0 &&
+        } else if (flags != 0 && SEEN_FRAME(atree) <= 2.0 &&
                    (pp->coll_flags & 1U) != 0) {
             nextaction = cur == P_ATTACK_QUICK2_R ? P_ATTACK_QUICK3 : P_ATTACK_QUICK2;
             interrupt = 2;
@@ -1055,7 +1106,7 @@ void DoPlayerAction(Player* pp)
             interrupt = 2;
             frame = (s32)(0.5 + atree->frame);
         } else {
-            if (daction != P_THROW && atree->frame >= 2.0f) {
+            if (daction != P_THROW && SEEN_FRAME(atree) >= 2.0f) {
                 interrupt = 2;
                 nextaction = ((dance + P_IDLE1) == P_IDLE2) ? P_THROW2_RELEASE : P_THROW_RELEASE;
             } else {
@@ -1345,6 +1396,11 @@ void DoPlayerAction(Player* pp)
         break;
     }
 
+#ifdef PLATFORM_PC
+    if (net_puppet_action(pp->index, cur, &nextaction)) {   /* online: another PC's hero does what it does there */
+        interrupt = 2;
+    }
+#endif
     /* resolve the sequence: the low power attacks fall back to P_ATTACK_PWRA_CLOSE(_R)
      * (0x23/0x24) when the model has no animation for them */
     action = nextaction;
@@ -1393,6 +1449,12 @@ void DoPlayerAction(Player* pp)
     }
 
     adv = DoAnimateTree(node, seq, frame, interrupt, 1, speed);
+#ifdef PLATFORM_PC
+    if (adv == 4 && nextaction == cur && atree->repeat == 0 && net_remote(pp->index)) {
+        adv = 0;   /* online: the move is over here and still goes on at the hero's own PC. It stands at its last frame; as a
+                      new move, all its effects started again every frame and used up the effect slots of everybody's */
+    }
+#endif
     if (adv != 0) {
         seq = PlayerAttackType(nextaction);
     } else {
@@ -1428,6 +1490,11 @@ void DoPlayerAction(Player* pp)
         case P_ATTACK_LOW:
         case P_ATTACK_LOW2:
             pp->act_bits |= 2;
+#ifdef PLATFORM_PC
+            if (cur == P_ATTACK_LOW || cur == P_ATTACK_LOW2) {
+                pp->act_bits |= PC_STRONG_SWING;   /* the strong attack against small enemies */
+            }
+#endif
             break;
         case P_ATTACK_SLOW1:
         case P_ATTACK_STEP:
@@ -1436,6 +1503,12 @@ void DoPlayerAction(Player* pp)
         case P_ATTACK_Q3TOSTEP1:
         case P_ATTACK_WALK2:
             pp->act_bits |= 4;
+#ifdef PLATFORM_PC
+            if (cur == P_ATTACK_SLOW1 || pc_strong_step[pp->index]) {
+                pp->act_bits |= PC_STRONG_SWING;
+            }
+            pc_strong_step[pp->index] = 0;
+#endif
             break;
         case P_ATTACK_KICK:
             pp->act_bits |= 8;
@@ -1532,6 +1605,11 @@ void DoPlayerAction(Player* pp)
         case P_ATTACK_LOW2:
         case P_ATTACK_KICK:
             pp->act_bits |= 1;
+#ifdef PLATFORM_PC
+            /* the light combo has these steps too: only one begun with the strong button is a strong attack */
+            pc_strong_step[pp->index] = (nextaction == P_ATTACK_STEP || nextaction == P_ATTACK_Q3TOSTEP1 || nextaction == P_ATTACK_WALK2) &&
+                                        (pp->attack_btn_held & 0x600) == 0x400;
+#endif
             if (pp->attack_btn_hit != 0) {
                 pp->attack_count = pp->attack_count + 1;
             } else {

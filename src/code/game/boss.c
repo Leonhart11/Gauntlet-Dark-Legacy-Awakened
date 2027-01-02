@@ -15,6 +15,9 @@
 #include "code/game/camera.h"
 #include "code/game/gauntworld.h"
 #include "code/game/items.h"
+#ifndef offsetof
+#define offsetof(type, memb) ((u32) & ((type*)0)->memb)
+#endif
 #include "code/game/critter.h"
 #include "code/game/sfx.h"
 #include "code/game/clock.h"
@@ -25,6 +28,10 @@
 #include "code/mb/vsprintf.h"
 #include "game/libc.h"
 #include "game/vec3f.h"
+#ifdef PLATFORM_PC
+#include "../../../port/host/net_game.h"
+#include "../../../port/host/trials.h"
+#endif
 
 
 /* Xbox struct ITEMSPEW {item; vel[3]} */
@@ -63,7 +70,13 @@ static f32 HealthMeterValue[3];
 static f32 HealthMeterMaxValue[3];
 static s32 HealthMeterXL[3];
 static s32 HealthMeterXR[3];
+#ifdef PLATFORM_PC
+#define MAX_SPEW 128        /* eight heroes' coins are 40 a time (up to 5 each) */
+static ITEMSPEW SpewItems[MAX_SPEW];
+#else
 static ITEMSPEW SpewItems[32];
+#define MAX_SPEW 0x20
+#endif
 f32 BossStartPos[3];
 
 /* .sbss */
@@ -126,6 +139,11 @@ void BossGenerateEnemy(f32 (*mat)[4]) {
     f32 tdir[3];
     Enemy *e;
 
+#ifdef PLATFORM_PC
+    if (net_follows()) {
+        return;   /* online the host's enemies come by themselves */
+    }
+#endif
     switch (BossType) {
     case 0x2C:
         for (i = 0; i < 2; i++) {
@@ -159,10 +177,21 @@ void BossDeath(void) {
     Vec3f tpos;
     s32 unused[10];
 
+#ifdef PLATFORM_PC
+    if (!trials_rush())   /* the boss rush: a portal comes instead (trials.c), and no shard and no key */
+#endif
     StartGoodWizard();
     BossIsDead = 1;
-    for (i = 0; i < 4; i++) {
+#ifdef PLATFORM_PC
+    if (!net_follows() && !trials_rush())   /* online the host gives it to everybody who is there */
+#endif
+    for (i = 0; i < MAX_PLAYERS; i++) {
         s32 state = players[i].state;
+#ifdef PLATFORM_PC
+        if (state == 0xB) {   /* fallen: as with the level itself; player 1's shards open the realms */
+            state = 8;
+        }
+#endif
         if (state == 1 || state == 8) {
             PlayerGiveShard(i, GetWorldOrder(CurWorld));
         }
@@ -173,7 +202,11 @@ void BossDeath(void) {
     tpos.x = BossCritInst->hdr->keydest[0] + tpos.x;
     tpos.y = BossCritInst->hdr->keydest[1] + tpos.y;
     tpos.z = BossCritInst->hdr->keydest[2] + tpos.z;
+#ifdef PLATFORM_PC
+    if (BossType < 42 && !trials_rush()) {
+#else
     if (BossType < 42) {
+#endif
         a = InitCustomEffect(item_anim2, "BOSSKEY", 0, 0);
         b = InitCustomEffect(item_anim2, "BOSSKEY2", 0, 0);
         BossKeySfx = StartFXSub(a, (f32 *)&tpos, 0x80000040, 0x880, 0.0f);
@@ -255,13 +288,13 @@ void HealthMeterUpdate(s32 idx, f32 health) {
         health = 0.0f;
     }
     if (HealthMeterValue[idx] > health) {
-        v = HealthMeterValue[idx] - (f32)(vb_elapsed * 3);
+        v = HealthMeterValue[idx] - (f32)(VB_SMOOTH(vb_elapsed) * 3);
         HealthMeterValue[idx] = v;
         if (v < health) {
             HealthMeterValue[idx] = health;
         }
     } else if (HealthMeterValue[idx] < health) {
-        v = HealthMeterValue[idx] + (f32)(vb_elapsed * 3);
+        v = HealthMeterValue[idx] + (f32)(VB_SMOOTH(vb_elapsed) * 3);
         HealthMeterValue[idx] = v;
         if (v > health) {
             HealthMeterValue[idx] = health;
@@ -309,7 +342,7 @@ void HealthMeterUpdate(s32 idx, f32 health) {
 s32 StartSpewItem(s32 type, s32 subtype, char *desc, s32 value, s32 prop, f32 *pos, f32 *vel, f32 time) {
     f32 mat[4][4];
 
-    if (NumSpewItems >= 0x20) {
+    if (NumSpewItems >= MAX_SPEW) {
         return -1;
     }
     CopyMat4(unitmat, (f32 *)mat);
@@ -329,9 +362,25 @@ s32 StartSpewItem(s32 type, s32 subtype, char *desc, s32 value, s32 prop, f32 *p
         SpewItems[NumSpewItems].item->data.powerup.duration = time;
         SpewItems[NumSpewItems].item->data.powerup.nograb = 0x78;
     }
+#ifdef PLATFORM_PC
+    net_item_thrown(SpewItems[NumSpewItems].item, vel);
+#endif
     NumSpewItems++;
     return NumSpewItems - 1;
 }
+
+#ifdef PLATFORM_PC
+/* online: the host's boss threw it */
+void pc_item_thrown(Item *item, f32 *vel) {
+    if (NumSpewItems < MAX_SPEW) {
+        SpewItems[NumSpewItems].item = item;
+        SpewItems[NumSpewItems].vel[0] = vel[0];
+        SpewItems[NumSpewItems].vel[1] = vel[1];
+        SpewItems[NumSpewItems].vel[2] = vel[2];
+        NumSpewItems++;
+    }
+}
+#endif
 
 static inline void damp(f32 *v, f32 fr) {
     if (*v > fr) {
@@ -381,14 +430,14 @@ void ProcessSpewItems(void) {
         }
         damp(&SpewItems[i].vel[0], fr);
         damp(&SpewItems[i].vel[2], fr);
-        UpdateObjWorldMat((OBJGRP*)((char *)SpewItems[i].item + 4));
+        UpdateObjWorldMat((OBJGRP*)((char *)SpewItems[i].item + offsetof(Item, objgrp)));
     }
 }
 
 static inline s32 StartSpewItemCopy(s32 type, s32 subtype, char *desc, s32 value, s32 prop, f32 *pos, f32 *vel, f32 time) {
     f32 mat[4][4];
 
-    if (NumSpewItems >= 0x20) {
+    if (NumSpewItems >= MAX_SPEW) {
         return -1;
     }
     CopyMat4(unitmat, (f32 *)mat);
@@ -408,6 +457,9 @@ static inline s32 StartSpewItemCopy(s32 type, s32 subtype, char *desc, s32 value
         SpewItems[NumSpewItems].item->data.powerup.duration = time;
         SpewItems[NumSpewItems].item->data.powerup.nograb = 0x78;
     }
+#ifdef PLATFORM_PC
+    net_item_thrown(SpewItems[NumSpewItems].item, vel);
+#endif
     NumSpewItems++;
     return NumSpewItems - 1;
 }
@@ -483,6 +535,20 @@ static void SkorneSpewItems(f32 *pos, f32 *vel, f32 yawrange) {
     f32 yaw;
     s32 i;
 
+#ifdef PLATFORM_PC
+    {   /* four pieces, as ever, or one for each hero */
+        s32 n = NumActivePlayers > 4 ? NumActivePlayers : 4;
+        dyaw = 2.0f * yawrange / n;
+        yaw = -yawrange + 0.5 * dyaw;
+        for (i = 0; i < n; i++) {
+            CoinIconInfo *b = &boss1_items[i % 4];
+            YawVec3(vel, tvel, yaw);
+            StartSpewItem(1, 9, b->name, b->value, b->properties, pos, tvel, b->duration);
+            yaw += dyaw;
+        }
+        return;
+    }
+#endif
     dyaw = 2.0f * yawrange / 4.0f;
     yaw = -yawrange + 0.5 * dyaw;
     for (i = 0; i < 4; i++) {

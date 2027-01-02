@@ -123,6 +123,34 @@ static inline f32 AudioVolMul(f32 *pos) {
     return vol;
 }
 
+#ifdef PLATFORM_PC
+#include "../../../port/host/net_game.h"
+#include "../../../port/host/coop.h"
+#include "../../../port/host/host.h"
+extern s32 BossType;
+s32 pc_keep_music;   /* a bank is loaded in the middle of play: the music needn't stop for it here */
+
+/* how loud something at pos is. Online the heroes can be far apart, each PC with its own view: only this PC's heroes
+ * listen, and what they can't see soon fades. Loudness goes with the square root of the level (bank.c), hence the fourth
+ * power: 12 dB less halfway. In a boss fight everybody is in the one arena and the original's levels hold. */
+static f32 pc_sound_mul(f32 *pos, s32 fades) {
+    f32 f;
+
+    if (pos == NULL || !net_on() || BossType >= 0) {
+        return fades ? AudioVolMul(pos) : 1.0f;
+    }
+    f = (45.0f - net_listen_distance(pos)) / 30.0f;
+    if (f <= 0.0f) {
+        return 0.0f;
+    }
+    if (f >= 1.0f) {
+        return 1.0f;
+    }
+    f *= f;
+    return f * f;
+}
+#endif
+
 static inline s32 EmptyTempTrack(void) {
     s32 i;
 
@@ -164,6 +192,9 @@ static inline s32 ClampVolume(s32 v) {
 }
 
 static inline u32 swap32(u32 value) {
+#ifdef PLATFORM_PC /* the files are little-endian (PS2 tools), as the PC is: nothing to swap */
+    return value;
+#endif
     u32 result;
     u8 *src = (u8 *)&value;
     u8 *dst = (u8 *)&result;
@@ -385,6 +416,16 @@ void AudioGameVolume(void) {
 void AudioAttractVolume(void) {
 }
 
+#ifdef PLATFORM_PC
+/* port/sdk/audio.c applies the two volumes to the finished sound; the game's own levels stay at its default */
+#define PC_VOL_LEVEL 0x80
+void ax_pc_set_volume(int music, int level);
+extern s32 pc_bank_tune;
+extern s32 pc_bank_word;
+f32 pc_bank_word_extra(s32 n, s32 word);
+#include "../../../port/host/narrator.h"
+#endif
+
 s32 AudioSetVolMusic(s32 music_vol) {
     volMusic = music_vol;
     if (music_vol < 0) {
@@ -394,6 +435,10 @@ s32 AudioSetVolMusic(s32 music_vol) {
         Errorf("AUDIO music volume can't be greater than %d  (%d)\n", 0xFF, music_vol);
         volMusic = 0xFF;
     }
+#ifdef PLATFORM_PC
+    ax_pc_set_volume(1, volMusic);
+    volMusic = PC_VOL_LEVEL;
+#endif
     return 1;
 }
 
@@ -406,6 +451,10 @@ s32 AudioSetVolSfx(s32 sfx_vol) {
         Errorf("AUDIO sfx volume can't be greater than %d  (%d)\n", 0xFF, sfx_vol);
         volSFX = 0xFF;
     }
+#ifdef PLATFORM_PC
+    ax_pc_set_volume(0, volSFX);
+    volSFX = PC_VOL_LEVEL;
+#endif
     return 1;
 }
 
@@ -531,6 +580,11 @@ void AudioUnloadPart(const char *pname) {
 
     if (NO_AUDIO == 0) {
         i = AudioFindPart(pname);
+#ifdef PLATFORM_PC
+        if (i < 0) { /* no such part: the original reads just before the table; the sound is off now anyway */
+            return;
+        }
+#endif
         p = &CurMode->parts[i];
         if (p->cur >= 0) {
             bidx = p->ids[p->cur];
@@ -733,7 +787,11 @@ s32 AudioLoadBank(s32 pidx, s32 bidx, s32 play, s32 attempt) {
     if (NO_AUDIO != 0) {
         return 0;
     }
+#ifdef PLATFORM_PC
+    if (!NO_STREAM && !pc_keep_music) {
+#else
     if (!NO_STREAM) {
+#endif
         AudioStreamStop();
     }
     i = EmptyDcsLoad();
@@ -804,6 +862,11 @@ s32 AudioLoadBankDesc(const char *pname, const char *bname, s32 play) {
         return 1;
     }
     i = AudioFindPart(pname);
+#ifdef PLATFORM_PC
+    if (i < 0) { /* no such part: the original reads just before the table; the sound is off now anyway */
+        return 1;
+    }
+#endif
     e = &CurMode->parts[i];
     j = AudioFindBank(e, bname);
     return AudioLoadBank(i, j, play, 0);
@@ -820,6 +883,11 @@ s32 AudioReplaceBank(char *pname, char *bname, s32 play) {
         return 1;
     }
     i = AudioFindPart(pname);
+#ifdef PLATFORM_PC
+    if (i < 0) { /* no such part: the original reads just before the table; the sound is off now anyway */
+        return 1;
+    }
+#endif
     entry = &CurMode->parts[i];
     for (j = 0; j < entry->count; j++) {
         item = &AudioData->entries[entry->ids[j]];
@@ -855,6 +923,15 @@ void LoadAudioData(void) {
     SndBank *b;
     SndSound *c;
 
+#ifdef PC_PTR8
+    {
+        u8 *file = AllocFile("audio", "audatps2.rom");
+        AudioData = pc_native_array(file, 1, sizeof(SndHeader), 0x18, "12 p3");
+        AudioData->modes = (SndMode *)(file + (uptr)AudioData->modes);
+        AudioData->entries = (SndBank *)(file + (uptr)AudioData->entries);
+        AudioData->sounds = (SndSound *)(file + (uptr)AudioData->sounds);
+    }
+#else
     AudioData = AllocFile("audio", "audatps2.rom");
 
     AudioData->numModes = swap32(AudioData->numModes);
@@ -867,6 +944,7 @@ void LoadAudioData(void) {
     AudioData->modes = (SndMode *)((u8 *)AudioData + (u32)AudioData->modes);
     AudioData->entries = (SndBank *)((u8 *)AudioData + (u32)AudioData->entries);
     AudioData->sounds = (SndSound *)((u8 *)AudioData + (u32)AudioData->sounds);
+#endif
 
     for (i = 0; i < AudioData->numModes; i++) {
         mode = &AudioData->modes[i];
@@ -884,6 +962,19 @@ void LoadAudioData(void) {
         }
     }
 
+#ifdef PLATFORM_PC
+    /* a voice bank part for each of players 5 to 8, like player 1's; players of one class share a bank */
+    for (i = 0; i < AudioData->numModes; i++) {
+        mode = &AudioData->modes[i];
+        for (j = 0; j < mode->count && strncmp(mode->parts[j].name, "PLAYER1", 16) != 0; j++) {
+        }
+        for (k = 5; j < mode->count && k <= MAX_PLAYERS && mode->count < 32; k++) {
+            mode->parts[mode->count] = mode->parts[j];
+            sprintf(mode->parts[mode->count].name, "PLAYER%d", (int)k);
+            mode->count++;
+        }
+    }
+#endif
     for (i = 0; i < AudioData->numEntries; i++) {
         b = &AudioData->entries[i];
         b->size = swap32(b->size);
@@ -1226,6 +1317,16 @@ u16 AudioTrack4(s32 track, s32 idx, s32 vol, f32 *pos, s32 pan, s32 pri) {
     s32 off;
     s32 prio;
     s32 bank;
+#ifdef PLATFORM_PC
+    s32 word = NARRATOR_WORD(idx); /* a new colour's name */
+    s32 whole = idx;
+
+    idx = NARRATOR_SOUND(idx);
+    if (g_coop_test_sounds) {
+        host_log("sound test: %X vol %d pri %d %s %.1f, bank %s\n", (int)idx, (int)vol, (int)pri, pos ? "at" : "everywhere",
+                 pos ? net_listen_distance(pos) : 0.0f, AudioData->entries[idx >> 16].handle ? "here" : "MISSING");
+    }
+#endif
 
     handle = 0;
     old = audQueMod;
@@ -1267,21 +1368,33 @@ u16 AudioTrack4(s32 track, s32 idx, s32 vol, f32 *pos, s32 pan, s32 pri) {
             tempTrackData[i].dcsresp.user = &tempTrackData[i].req;
             tempTrackData[i].req.idx = idx;
             tempTrackData[i].req.vol = vol;
-            tempTrackData[i].req.pos = (s32)pos;
+            tempTrackData[i].req.pos = (s32)(sptr)pos; /* nobody reads it */
             tempTrackData[i].req.pan = pan;
             tempTrackData[i].req.pri = pri;
             tempTrackData[i].req.tid = sAudioVoiceSeq;
             handle = tempTrackData[i].req.tid;
+#ifdef PLATFORM_PC
+            /* tunes have priority 1 and a bank of their own; the volume bars' test sounds (also 1) are in bank 0 */
+            pc_bank_tune = pri == 1 && (idx >> 16) != 0;
+            pc_bank_word = word;
+#endif
             if (aud_mput_cb(buf, 3, &tempTrackData[i].dcsresp) <= 0) {
                 AudioErr |= 2;
                 tempTrackData[i].req.pri = 0;
                 tempTrackData[i].req.tid = 0;
             }
+#ifdef PLATFORM_PC
+            pc_bank_tune = 0;
+            pc_bank_word = 0;
+#endif
         }
         if (old == 0) {
             audQueMod = 0;
         }
     } else if (track < 0 && pos == NULL) {
+#ifdef PLATFORM_PC
+        idx = whole;
+#endif
         AudioAnyQueAdd4(0, idx, vol, pan, pri, -1.0f, 2.0f);
     }
     return handle;
@@ -1323,6 +1436,12 @@ u16 AudioSFX(s32 idx, f32 *pos, s32 svol, s32 pri) {
         return 0;
     }
     pan = AudioAngCopy(pos);
+#ifdef PLATFORM_PC
+    svol = svol * pc_sound_mul(pos, 0);
+    if (svol <= 0) {
+        return 0;
+    }
+#endif
     return AudioTrack4(-1, idx, svol, pos, pan, pri);
 }
 
@@ -1347,7 +1466,11 @@ u16 AudioSFX3(s32 idx, f32 *pos, s32 svol, s32 pri) {
     if (idx < 0) {
         return 0;
     }
+#ifdef PLATFORM_PC
+    volmul = pc_sound_mul(pos, 1);
+#else
     volmul = AudioVolMul(pos);
+#endif
     if (volmul <= 0.0) {
         return 0;
     }
@@ -1472,6 +1595,11 @@ f32 AudioAnyQueAdd4(s32 que, s32 idx, s32 vol, s32 pan, s32 pri, f32 len, f32 ma
     s32 *count;
     s32 n;
     s32 old;
+#ifdef PLATFORM_PC
+    s32 whole = idx;
+
+    idx = NARRATOR_SOUND(idx);
+#endif
 
     old = audQueMod;
     if ((game_mode & 0x8000) && attract_audio_flag == 0) {
@@ -1502,10 +1630,18 @@ f32 AudioAnyQueAdd4(s32 que, s32 idx, s32 vol, s32 pan, s32 pri, f32 len, f32 ma
         snd = (idx & 0xFFF) + b0->entries[idx >> 16].index;
         if (len <= 0.0) {
             len = 60.0f * b0->sounds[snd].len;
+#ifdef PLATFORM_PC
+            if (NARRATOR_WORD(whole) != 0 && b0->entries[idx >> 16].handle != 0xFFFF) {
+                len += 60.0f * pc_bank_word_extra((idx & 0xFFF) + b0->entries[idx >> 16].handle, NARRATOR_WORD(whole));
+            }
+#endif
         }
         b0->sounds[snd].time = sum;
     }
     audQueMod = 1;
+#ifdef PLATFORM_PC
+    idx = whole;
+#endif
     audioQue[que][n].idx = idx;
     audioQue[que][n].vol = vol;
     audioQue[que][n].pan = pan;

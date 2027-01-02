@@ -24,6 +24,9 @@
 #include "code/iop/buffile.h"
 #include "code/game/dcs_ps2.h"
 #include "game/libc.h"
+#ifdef PLATFORM_PC
+#include "../../../port/host/narrator.h"
+#endif
 
 typedef struct DcsBankEntry {
     s32 start; /* first call index of the bank */
@@ -59,6 +62,19 @@ typedef struct DcsLayout {
  * pitchBase, size, Coefficients, Pred_Scale), sChainStarts 0x1000, sChainLinks
  * 0x5000 (counted by sNumChains/sNumChainLinks), poolSPU 0xC (struct _pool),
  * gVoice 0xF0 (12 voices, used by the voice* functions). */
+#ifdef PLATFORM_PC
+/* PC: the code reaches these through DcsLayout, so they must really be one
+ * contiguous block; the PC compiler/linker would place them freely. */
+static DcsLayout sDcsLayout;
+#define gBank sDcsLayout.banks
+#define gSample sDcsLayout.samples
+#define sChainStarts sDcsLayout.callStart
+#define sChainLinks sDcsLayout.callInstr
+#define poolSPU sDcsLayout.pool
+#define gVoice sDcsLayout.channels
+#define dcsSampleReq sDcsLayout.sampleReq
+#define dcsAramReq sDcsLayout.aramReq
+#else
 static DcsBankEntry gBank[16];     /* 0x802C9EE0 */
 static DcsSample gSample[2048];    /* 0x802C9F60 */
 static u16 sChainStarts[2048];     /* 0x802EFF60 */
@@ -67,6 +83,7 @@ static MemPoolLists poolSPU;       /* 0x802F5F60 */
 static DcsChannel gVoice[12];      /* 0x802F5F6C */
 static ARQRequest dcsSampleReq;
 static ARQRequest dcsAramReq;
+#endif
 /* 0x8000 bytes (0x802F60A0) that no code on GC references; type unknown.
  * GC-only: BANK.OBJ has no 0x8000-byte object in the PDB. It lands 32-byte
  * aligned without an alignment attribute (with one it matches as well). */
@@ -359,6 +376,46 @@ static inline void lowerVoices(s32 delta) {
     }
 }
 
+#ifdef PLATFORM_PC
+/* which of the 12 bank voices play a tune (shop, map, hero select) and so follow the Music volume, not the Sfx one;
+   the 2 stream voices are always music (and movies) */
+s32 pc_bank_tune; /* audio.c AudioTrack4: the sound being started is a tune */
+static u8 pc_voice_tune[12];
+/* host/narrator.c: the word that takes the place of the first sample of the sound being started, 0 for none */
+s32 pc_bank_word;
+static s32 pc_start_word; /* only while BankPlay starts that first sample */
+
+/* how much longer (seconds) a sound gets when the word takes the place of its first sample */
+f32 pc_bank_word_extra(s32 n, s32 word) {
+    s32 bank = (n >> 12) - 1;
+    s32 idx;
+    DcsSample* e;
+
+    if (word == 0 || bank < 0 || bank >= 16) {
+        return 0.0f;
+    }
+    idx = (n & 0xFFF) + gBank[bank].start;
+    if (idx <= 0 || idx > sNumChains) {
+        return 0.0f;
+    }
+    e = &gSample[sChainLinks[sChainStarts[idx - 1]] & 0xFFF];
+    if (e->rate == 0) {
+        return 0.0f;
+    }
+    return (f32)narrator_word_samples(word) / NARRATOR_RATE - (f32)(e->length / 8 * 14) / (e->rate * 48000.0f / 4096.0f);
+}
+
+int dcs_pc_voice_music(const AXVPB* v) {
+    s32 i;
+    for (i = 0; i < 12; i++) {
+        if (sVoice[i] == v) {
+            return pc_voice_tune[i];
+        }
+    }
+    return 1;
+}
+#endif
+
 s32 BankPlay(s32 n, s32 volpan, s32 pri) {
     s32 ret = -1;
     s32 idx;
@@ -370,6 +427,9 @@ s32 BankPlay(s32 n, s32 volpan, s32 pri) {
         d = FindMarker(sChainLinks, 0x2800, sChainStarts[idx - 1]) + 1;
         ret = voiceFind(pri);
         if (ret >= 0) {
+#ifdef PLATFORM_PC
+            pc_voice_tune[ret] = pc_bank_tune != 0;
+#endif
             gVoice[ret].volume = ((volpan >> 16) * d[0]) / 127 - gVolDuck;
             gVoice[ret].pan = (u16)volpan;
             gVoice[ret].duck = 0;
@@ -382,7 +442,13 @@ s32 BankPlay(s32 n, s32 volpan, s32 pri) {
             }
             gVoice[ret].duck = d[1];
             gVoice[ret].cursor = sChainStarts[idx - 1];
+#ifdef PLATFORM_PC
+            pc_start_word = pc_bank_word;
+#endif
             voicePlayNextSample(ret);
+#ifdef PLATFORM_PC
+            pc_start_word = 0;
+#endif
         }
     }
     return ret;
@@ -558,6 +624,11 @@ s32 BankLoad(FILEBUF_OPEN* fileopen) {
         }
         FileBufClose(h);
     }
+#ifdef PLATFORM_PC
+    else {
+        err = 1;   /* told as a failure: with 0 the game would wait for it for ever */
+    }
+#endif
     if (gCancelLoad != 0) {
         ret = -2;
     } else if (err != 0) {
@@ -636,7 +707,7 @@ s32 readVags(FileBuf* file, BankHeader* vbk) {
         if (VagParseHeader(file, (VagHeader*)hd, slot) >= 0) {
             size = slot->length;
             if (BytesFree() >= (alloc = (size + 0x3F) & ~0x3F)) {
-                slot->memEE.address = (u32)AllocHiMem(alloc);
+                slot->memEE.address = (uptr)AllocHiMem(alloc);
                 slot->memEE.size = alloc;
                 slot->memEE.prev = &slot->memEE;
                 slot->memEE.next = &slot->memEE;
@@ -705,7 +776,7 @@ s32 readCalls(FileBuf* file, BankHeader* hdr) {
         nCall = hdr->count;
         switch (version) {
         case 0x100:
-            if ((u32)dst & 3) {
+            if ((uptr)dst & 3) {
                 src = (u32*)(dst + 1);
             } else {
                 src = (u32*)dst;
@@ -933,6 +1004,17 @@ s32 voicePlayNextSample(s32 voice) {
             addr.endAddressLo = end;
             addr.currentAddressHi = start >> 16;
             addr.currentAddressLo = start;
+#ifdef PLATFORM_PC
+            if (pc_start_word != 0) {
+                start = narrator_word_address(pc_start_word);
+                end = start + narrator_word_samples(pc_start_word) - 1;
+                addr.format = 10; /* 16-bit samples */
+                addr.loopAddressHi = addr.currentAddressHi = start >> 16;
+                addr.loopAddressLo = addr.currentAddressLo = start;
+                addr.endAddressHi = end >> 16;
+                addr.endAddressLo = end;
+            }
+#endif
             AXSetVoiceAddr(sVoice[voice], &addr);
             AXSetVoiceSrcType(sVoice[voice], 1);
         }
@@ -978,7 +1060,7 @@ s32 sampleSpuToSpu(void* blkSPU, s32 addr) {
 /* 0x800D3674 */
 s32 sampleEEToSpu(MemListNode* blkEE, s32 data) {
     DcsLayout* p = (DcsLayout*)gBank;
-    u32* dst = (u32*)((u8*)blkEE + ((u8*)&p->samples[0].memSPU - (u8*)&p->samples[0].memEE));
+    uptr* dst = (uptr*)((u8*)blkEE + ((u8*)&p->samples[0].memSPU - (u8*)&p->samples[0].memEE));
     MemPoolLists* buf = &p->pool;
     if (data != 0) {
         pool_alloc_at(buf, (MemListNode*)dst, blkEE->size, data);
@@ -1018,7 +1100,7 @@ s32 sampleSpuToEE(DcsSample* blkSPU, s32 data) {
     if ((u32)BytesFree() < ((blkSPU->memSPU.size + 0x3F) & ~0x3F)) {
         return -2;
     }
-    node->address = (u32)AllocHiMem((blkSPU->memSPU.size + 0x3F) & ~0x3F);
+    node->address = (uptr)AllocHiMem((blkSPU->memSPU.size + 0x3F) & ~0x3F);
     node->size = (blkSPU->memSPU.size + 0x3F) & ~0x3F;
     node->prev = node;
     node->next = node;
@@ -1037,7 +1119,7 @@ void dcsAramReadTop(void* dst, u32 len) {
     dcsAramBusy = 1;
     src = 0x01000000 - len;
     DCFlushRange(dst, len);
-    ARQPostRequest(&dcsAramReq, 0, 1, 1, src, (u32)dst, len, dcsAramCallback);
+    ARQPostRequest(&dcsAramReq, 0, 1, 1, src, (uptr)dst, len, dcsAramCallback);
     while (dcsAramBusy != 0) {
     }
     DCInvalidateRange(dst, len);
@@ -1049,7 +1131,7 @@ void dcsAramWriteTop(void* src, u32 len) {
     dcsAramBusy = 1;
     dst = 0x01000000 - len;
     DCFlushRange(src, len);
-    ARQPostRequest(&dcsAramReq, 0, 0, 1, (u32)src, dst, len, dcsAramCallback);
+    ARQPostRequest(&dcsAramReq, 0, 0, 1, (uptr)src, dst, len, dcsAramCallback);
     while (dcsAramBusy != 0) {
     }
 }
@@ -1058,7 +1140,7 @@ void dcsAramWriteTop(void* src, u32 len) {
 void dcsAramWrite(void* src, u32 dst, u32 len) {
     dcsAramBusy = 1;
     DCFlushRange(src, len);
-    ARQPostRequest(&dcsAramReq, 0, 0, 1, (u32)src, dst, len, dcsAramCallback);
+    ARQPostRequest(&dcsAramReq, 0, 0, 1, (uptr)src, dst, len, dcsAramCallback);
     while (dcsAramBusy != 0) {
     }
 }
@@ -1067,7 +1149,7 @@ void dcsAramWrite(void* src, u32 dst, u32 len) {
 void dcsAramRead(u32 src, void* dst, u32 len) {
     dcsAramBusy = 1;
     DCFlushRange(dst, len);
-    ARQPostRequest(&dcsAramReq, 0, 1, 1, src, (u32)dst, len, dcsAramCallback);
+    ARQPostRequest(&dcsAramReq, 0, 1, 1, src, (uptr)dst, len, dcsAramCallback);
     while (dcsAramBusy != 0) {
     }
     DCInvalidateRange(dst, len);
@@ -1337,6 +1419,16 @@ s32 VagParseHeader(FileBuf* file, VagHeader* vag, DcsSample* sample) {
         /* buf has the layout of Nintendo's 0x60-byte DSP-ADPCM header (coef[16] at
          * 0x1C, ps at 0x3E); no struct for it here */
         sample->predScale = *(u16*)(ADPCMInfo + 0x3E);
+#ifdef PLATFORM_PC
+        { /* Nintendo's DSP-ADPCM header is big-endian */
+            s32 k;
+            for (k = 0; k < 8; k++) {
+                sample->coef[k][0] = __builtin_bswap16(sample->coef[k][0]);
+                sample->coef[k][1] = __builtin_bswap16(sample->coef[k][1]);
+            }
+            sample->predScale = __builtin_bswap16(sample->predScale);
+        }
+#endif
     } else if (vag->type == 0x29) {
         sample->predScale = 1;
     }

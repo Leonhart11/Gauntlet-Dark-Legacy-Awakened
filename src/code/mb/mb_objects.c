@@ -41,9 +41,18 @@ f64 __sin(f64 angle);
 f64 __cos(f64 angle);
 
 /* .bss */
-static MBObjEntry psys_objects[256];
-static MBObjEntry dist_objects[256];
-static MBObjEntry sort_objects[1024];
+#ifdef PLATFORM_PC
+#define PSYS_OBJECTS 4096
+#define DIST_OBJECTS 4096
+#define SORT_OBJECTS 16384 /* room for Coop Scaling's enemies and everybody's effects */
+#else
+#define PSYS_OBJECTS 256
+#define DIST_OBJECTS 256
+#define SORT_OBJECTS 1024
+#endif
+static MBObjEntry psys_objects[PSYS_OBJECTS];
+static MBObjEntry dist_objects[DIST_OBJECTS];
+static MBObjEntry sort_objects[SORT_OBJECTS];
 
 /* .sdata (Xbox MB_OBJECTS.OBJ data: ALPHADISTMAX, ALPHADIST2MAX) */
 f32 ALPHADISTMAX = 100.0f;
@@ -149,7 +158,11 @@ void MBSetObject(mbnode* node, s32 mbidx) {
 /* Returns 0 = cull, 1 = draw immediately, 2 = goes to a queue. */
 int MBDrawObjectTest(mbnode* node, void* mat, int alphasort) {
     int cull;
+#ifdef PLATFORM_PC
+    cull = !pc_near_view((f32*)mat, node->data.romobj->BndRad);
+#else
     cull = !MBWorldSphereVisible((f32*)((u8*)mat + 48), node->data.romobj->BndRad);
+#endif
     if (pb_window_debug->enable != 0 && pb_window_debug->no_view_cull != 0) {
         cull = 0;
     }
@@ -325,6 +338,33 @@ void QuickYawMat(f32* mat) {
     YawMat3(mat, WrapYaw(yaw));
 }
 
+#ifdef PLATFORM_PC
+/* qsort moves whole entries about, a byte at a time in Windows' own: here it sorts small ones that say which entry is meant.
+ * It compares and swaps by place, so equal keys end up in the same order as before. */
+typedef struct { f32 key; s32 at; } SortKey;
+static SortKey sort_keys[SORT_OBJECTS];
+static const SortKey* sort_order;   /* DrawSortObjectsSub goes by it; NULL: as they lie */
+
+static int CmpKey(const void* va, const void* vb) {
+    f32 d = ((const SortKey*)vb)->key - ((const SortKey*)va)->key;
+    if (d > 0.0) return 1;
+    if (d < 0.0) return -1;
+    return 0;
+}
+
+static void draw_sorted(MBObjEntry* list, s32 n) {
+    s32 i;
+    for (i = 0; i < n; i++) {
+        sort_keys[i].key = list[i].key;
+        sort_keys[i].at = i;
+    }
+    qsort(sort_keys, n, sizeof(SortKey), CmpKey);
+    sort_order = sort_keys;
+    DrawSortObjectsSub(0, list, n);
+    sort_order = NULL;
+}
+#endif
+
 /* Queue flushes; pbRenderNode calls them for node types 9, 8 and 7. */
 
 void MBDrawPsysObjects(void) {
@@ -335,14 +375,22 @@ void MBDrawPsysObjects(void) {
 
 void MBDrawDistObjects(void) {
     s32 n = dist_object_count;
+#ifdef PLATFORM_PC
+    draw_sorted(dist_objects, n);
+#else
     qsort(dist_objects, n, sizeof(MBObjEntry), CmpDist);
     DrawSortObjectsSub(0, dist_objects, n);
+#endif
 }
 
 void MBDrawSortObjects(void) {
     s32 n = sort_object_count;
+#ifdef PLATFORM_PC
+    draw_sorted(sort_objects, n);
+#else
     qsort(sort_objects, n, sizeof(MBObjEntry), CmpDist);
     DrawSortObjectsSub(0, sort_objects, n);
+#endif
 }
 
 /* Draw a run of queue entries, dispatching on each object's drawType. */
@@ -350,6 +398,9 @@ static void DrawSortObjectsSub(int start, MBObjEntry* list, int count) {
     int i;
     MBObjEntry* e = &list[start];
     for (i = start; i < count; i++, e++) {
+#ifdef PLATFORM_PC
+        if (sort_order != NULL) e = &list[sort_order[i].at];
+#endif
         s8 t = e->obj->type;
         if (t == 12) {
             /* nothing */
@@ -373,7 +424,7 @@ static void DrawSortObjectsSub(int start, MBObjEntry* list, int count) {
 
 int AddPsysObject(void* mat, mbnode* node) {
     MBObjEntry* e;
-    if (psys_object_count >= 0xFF) {
+    if (psys_object_count >= PSYS_OBJECTS - 1) {
         Errorf("TOO MANY PSYS OBJECTS: %d", psys_object_count);
         return 0;
     }
@@ -387,7 +438,7 @@ int AddPsysObject(void* mat, mbnode* node) {
 
 int AddDistObject(void* mat, mbnode* node, f32 distsq) {
     MBObjEntry* e;
-    if (dist_object_count >= 0xFF) {
+    if (dist_object_count >= DIST_OBJECTS - 1) {
         Errorf("TOO MANY ALPHA DIST OBJECTS: %d", dist_object_count);
         return 0;
     }
@@ -409,7 +460,7 @@ int AddDistObject(void* mat, mbnode* node, f32 distsq) {
 
 int AddSortObject(void* mat, mbnode* node, f32 distsq) {
     MBObjEntry* e;
-    if (sort_object_count >= 1023) {
+    if (sort_object_count >= SORT_OBJECTS - 1) {
         Errorf("TOO MANY ALPHA SORT OBJECTS: %d", sort_object_count);
         return 0;
     }

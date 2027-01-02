@@ -1,6 +1,13 @@
 /* code/game/attract.c: .text 0x800137BC-0x8001516C (Xbox ATTRACT.OBJ). */
 #include "common.h"
 #include "code/game/attract.h"
+#ifdef PLATFORM_PC
+#include "../../../port/host/menu_pc.h"
+#include "../../../port/host/updater.h"
+#include "game_version.h"           /* made by build_pc.py from port/version.txt */
+s32 assign_controller(s32 ctrl);     /* controls.c */
+int pc_pad_claim_keyboard(void);    /* port/sdk/pad.c */
+#endif
 #include "code/mb/ml_text.h"
 #include "code/mb/ml_error.h"
 #include "code/mb/ml_fmath.h"
@@ -9,6 +16,21 @@
 #include "code/game/main.h"
 #include "code/mb/mb_window.h"
 #include "code/mb/mb_model.h"
+
+#ifdef PLATFORM_PC
+/* title "Press Start" names the device's own Start button, in the same glowing letters (prompts.c) */
+static char* pc_press_start(void) {
+    const char* prompt_start_word(int player);
+    static char text[64];
+    strcpy(text, "Press ");
+    strcat(text, prompt_start_word(0));
+    return text;
+}
+#define PC_PRESS_START pc_press_start()
+#else
+#define PC_PRESS_START "Press Start"
+#endif
+
 #include "code/mb/mb_font.h"
 #include "code/mb/mb_blit.h"
 #include "code/mb/pb_texture.h"
@@ -320,6 +342,42 @@ void *titleblit[4];
 
 
 
+#ifdef PLATFORM_PC
+void awakened_title(void);          /* port/host/awakened.c */
+/* the version, faint in the picture's bottom right corner; widescreen reaches past the 512 wide 4:3 part */
+#define PC_VERSION_FONT 6           /* the menus' letters; pc_text_plain adds the signs they lack */
+#define PC_VERSION_SIZE 0.31f
+static void pc_draw_corner(s32 y, char* text, u32 rgb, s32 clear) {
+    extern int pc_text_plain;
+    f32 pc_plain_width(s32 font, s32 c, f32 scale);
+    float gfx_wide_factor(void);
+    MBTextMsg* m;
+    f32 w = 0;
+    s32 i, right = 256 + (s32)(256 * gfx_wide_factor());
+
+    for (i = 0; text[i] != 0; i++) {
+        w += pc_plain_width(PC_VERSION_FONT, text[i], PC_VERSION_SIZE);
+    }
+    pc_text_plain = 1;
+    m = DrawTextScaled(1, y, PC_VERSION_FONT, rgb, PC_VERSION_SIZE, text);
+    pc_text_plain = 0;
+    if (m != NULL) {
+        m->x = (s16)(right - 10 - w);
+        MBFontMsgSetAlpha(m, clear);  /* 0 solid, 255 clear */
+    }
+}
+static void pc_draw_version(void) {
+    static char text[] = "v" GAME_VERSION;
+    char news[80];
+
+    pc_draw_corner(366, text, 0xF0E2BE, 140);
+    updater_title();
+    if (updater_state() == UP_NEW || updater_state() == UP_READY) {   /* a line above it, easier to see */
+        snprintf(news, sizeof news, updater_state() == UP_NEW ? "Update available: v%s" : "Restart to finish the update to v%s", updater_version());
+        pc_draw_corner(355, news, 0xF4DA5C, 40);
+    }
+}
+#endif
 
 void do_titlescreen(void) {
     s32 alldone;
@@ -356,6 +414,17 @@ void do_titlescreen(void) {
         alldone = 0;
     }
     ret = controls_first_active_player();
+#ifdef PLATFORM_PC
+    if (ret < 0 && optmenu_active == 0 && titlemenu_startgame == 0) {
+        const PcMouse* pc_m = pc_mouse();
+        pc_mouse_clickable();
+        if (pc_m->lclick && pc_m->inside && pc_pad_claim_keyboard() >= 0) {
+            /* "Press Enter": a left click goes on too. It joins the keyboard-and-mouse player as Start does: the
+               menu closes at once for a player who has not joined */
+            ret = assign_controller(pc_pad_claim_keyboard());
+        }
+    }
+#endif
     if (ret < 0) {
         new_start(-1);
     }
@@ -364,7 +433,7 @@ void do_titlescreen(void) {
         TitleMenuInit(ret);
     }
     if (optmenu_active == 0 && titlemenu_startgame == 0) {
-        DrawGlowText(1.0f, -0x100, 0x140, "Press Start");
+        DrawGlowText(1.0f, -0x100, 0x140, PC_PRESS_START);
         if ((AuxLevels & 0x10) && (JoyAnyLevel & 0x0F000000)) {
             titlescreen_timeout = 0;
         }
@@ -374,6 +443,10 @@ void do_titlescreen(void) {
         MBBlitSetHide(titleglow, 1);
     } else {
         MBBlitSetHide(titleglow, 0);
+#ifdef PLATFORM_PC
+        pc_draw_version();
+        awakened_title();
+#endif
     }
     if (state == 2) {
         if (did_titlesound == 0) {
@@ -761,7 +834,7 @@ void do_flyby(void) {
         MBSetTexMipK(v - 4);
     }
     if (exit_attract == 0) {
-        DrawGlowText(1.0f, -0x100, 0x140, "Press Start");
+        DrawGlowText(1.0f, -0x100, 0x140, PC_PRESS_START);
     }
 }
 
@@ -801,7 +874,7 @@ s32 do_movie(void) {
         attract_advance(0);
     }
     game_movie_state = 0x20;
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         if (new_start(i) || (AuxLevels & 4)) {
             exit_attract = 2;
         }

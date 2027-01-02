@@ -4,6 +4,8 @@
 #include "types.h"
 #include "code/game/player.h"
 
+struct Enemy;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -41,16 +43,16 @@ extern MissileInfo BallistaMissileInfo;
 extern MissileInfo BossElecMissileInfo;
 extern MissileInfo BossAcidMissileInfo;
 extern MissileDescription PlayerMissileDesc[16];
-extern MissileTreeInfo PlayerMissileTreeInfo[4];
+extern MissileTreeInfo PlayerMissileTreeInfo[MAX_PLAYERS];
 extern char DmgTypeDesc[5][8];
 extern char EnemyMissileDesc[3][8];
 extern f32 wizlight_color[12];
 extern f32 pojo_offset[3];
 extern s32 pmissile_sfxidx[5];
-extern s32 WeapThrowFx[4][5];
-extern void *WeapHoldFxTree[4][5];
-extern void *FamiliarSpit[5];
-extern void *FamiliarTree[4][2];
+extern s32 WeapThrowFx[MAX_PLAYERS][5];
+extern void *WeapHoldFxTree[MAX_PLAYERS][5];
+extern void *FamiliarSpit[MAX_PLAYERS + 1];
+extern void *FamiliarTree[MAX_PLAYERS][2];
 extern void *EnemyMissileTree[28][3];
 extern void *BreatheElecTree;
 extern void *BreatheAcidTree;
@@ -63,7 +65,7 @@ extern void *BossAcidTree;
 extern void *BossElecTree;
 extern void *BallistaTree;
 extern s32 WeaponStreakTex;
-extern u32 streak_color[4];
+extern u32 streak_color[MAX_PLAYERS];
 extern u32 streak_alpha[8];
 
 void InitPlayerMissiles(void *pp);
@@ -72,6 +74,9 @@ void InitEnemyMissiles(s32 type);
 s32 StartMissile(s32 idx, f32 *pos, f32 *dir, u32 type, MissileInfo *minfo, void *mtree,
                  s32 count, u32 fxflags, f32 speed, f32 damage);
 s32 PlayerStartMissile(Player *pp, f32 *dir, s32 dmgtype, s32 offsetflag, f32 attdist, f32 power);
+#ifdef PLATFORM_PC
+extern s32 pc_throw_target;
+#endif
 s32 EnemyStartMissile(struct Enemy *ep, f32 *target, f32 *startpos, s32 mtype);
 void CalcTargetDir(f32 *dvec, f32 speed, f32 invspeed, f32 weight, f32 deltay);
 

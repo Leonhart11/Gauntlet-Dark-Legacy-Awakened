@@ -16,6 +16,11 @@
 #include "code/game/attract.h"
 #include "code/game/gamemain.h"
 #include "code/game/gamedefs.h"
+#ifdef PLATFORM_PC
+#include "../../../port/host/net_game.h"
+
+static int pc_voice_num, pc_voice_left;   /* the hint said last, and how long its box would stand (frames of 1/60 s) */
+#endif
 
 
 /* code/game/tutorial.c: .text 0x800A4870-0x800A5734 (6 functions). In-game
@@ -103,7 +108,11 @@ static HELPTAB helptab[256] = {
     {0, 0, 0x32, 3, 0x6B, -1, S_5WAYSHOTVOX},
     {0, 0, 0x32, 3, 0x6C, -1, S_SUPERVOX},
     {0, 0, 0x32, 3, 0x6D, -1, S_ANTIDEATHVOX},
+#ifdef PLATFORM_PC
+    {0, 0, 0x28, 0, 0x6E, -1, 0},   /* who is It: the tag's sound says it, not the narrator */
+#else
     {0, 0, 0x28, 0, 0x6E, -1, S_NOWIT},
+#endif
     {0, 0, 0x32, 3, 0x6F, -1, S_STOPPEDVOX},
     {0, 0, 0x32, 3, 0x70, -1, S_REFLECTSHVOX},
     {0, 0, 0x32, 3, 0x71, -1, S_LEVVOX},
@@ -311,6 +320,21 @@ static HELPTAB helptab[256] = {
     {0, 0, 0, 0, 0, 0, 0},
 };
 
+#ifdef PLATFORM_PC
+/* a hint still up when the level changed: its scroll went with the old level, and removing it now would take away
+ * whatever has its place by now (a pop-up at a panel then jumped to the middle of the picture) */
+static void pc_help_forget(void) {
+    extern s32 pc_blits_age;
+    static s32 age;
+    int i;
+    if (age != pc_blits_age) {
+        age = pc_blits_age;
+        for (i = 0; i < 4; i++) {
+            help_border[i] = NULL;
+        }
+    }
+}
+#endif
 void DoHelp(void) {
     void **border;
     int i;
@@ -319,12 +343,17 @@ void DoHelp(void) {
 
     border = help_border;
     if (paused == 0) {
+#ifdef PLATFORM_PC
+        if (pc_voice_left > 0) {
+            pc_voice_left -= vb_elapsed;
+        }
+#endif
         if ((help_interval -= vb_elapsed) < 0) {
             help_interval = 0;
         }
     }
     n = 0;
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < MAX_PLAYERS; i++) {
         state = players[i].state;
         if (state == 1) {
             break;
@@ -334,9 +363,12 @@ void DoHelp(void) {
         }
         n++;
     }
-    if (n == 4) {
+    if (n == MAX_PLAYERS) {
         help_time = 0;
     }
+#ifdef PLATFORM_PC
+    pc_help_forget();
+#endif
     if (help_flag == 0) {
         return;
     }
@@ -385,7 +417,7 @@ static inline void set_help_displayed(int num, int pidx) {
 
     if (pidx < 0) {
         lo = 0;
-        hi = 3;
+        hi = MAX_PLAYERS - 1;
     } else {
         lo = pidx;
         hi = pidx;
@@ -397,6 +429,82 @@ static inline void set_help_displayed(int num, int pidx) {
         }
     }
 }
+
+#ifdef PLATFORM_PC
+/* what happened to a hero (a level gained, a power taken, who is It); the others are advice */
+static int pc_hint_event(const HELPTAB *e) {
+    return e->sound == S_GAINEDLEVEL || e->sound == S_POJOVOX || (e->sound >> 16) == 2;
+}
+
+void pc_hint_say(int num, int pnum) {
+    const HELPTAB *e = &helptab[num];
+
+    pc_voice_num = num;
+    pc_voice_left = (e->idx >= 0 ? 1 : StringTextNum(e->msg)) * 0x3C + 0x1E;
+    help_interval = announcer_interval_tab[help_interval_idx++];
+    if (announcer_interval_tab[help_interval_idx] < 0) {
+        help_interval_idx--;
+    }
+    AudioHelp(pnum < 0 ? 0 : pnum, e->sound, -1);
+}
+
+/* Online a hint shows no box, which would hold everybody up, but the narrator says it, on every PC of the match. What happened
+ * to a hero waits for its turn (net_game.c). Advice is said by NewHelp's rules (which one goes before another, the pause between
+ * two), and only when nothing else is to be said: it comes again another time. 1: it was said, or will be */
+int pc_hint_voice(int num, int pnum, int told) {
+    static u8 heard[256];   /* in this session: heroes of other PCs come back with the counts they brought */
+    const HELPTAB *e;
+    int event;
+
+    if (num < 0 || num >= num_helps) {
+        return 0;
+    }
+    e = &helptab[num];
+    if (e->msg < 0 || e->sound <= 0) {
+        return 0;
+    }
+    event = pnum >= 0 && pc_hint_event(e);
+    if (!event && (trig_cam_active != 0 || net_voice_busy())) {
+        return 0;
+    }
+    if (!told && !net_hint_mine(pnum, e->freq == 0 && num != 0x32)) {   /* 0x32: who is It */
+        return 0;
+    }
+    switch (e->freq) {
+    case 0:
+        break;
+    case 1:
+        if (help_displayed(num, -1) & 0xF) return 0;
+        break;
+    case 2:
+        if (help_displayed(num, pnum) != 0 || (heard[num] & (pnum < 0 ? 0xFF : 1 << pnum))) return 0;
+        break;
+    case 3:
+    default:
+        if ((help_displayed(num, -1) & 0x100) || heard[num]) return 0;
+        break;
+    }
+    if (!event && pc_voice_left > 0 && helptab[pc_voice_num].pri >= e->pri) {
+        return 0;
+    }
+    if (!event && (num <= 0x1C || (num >= 0x2C && num <= 0x2D) || num == 0x37 || num == 0x50) && help_interval > 0) {
+        return 0;
+    }
+    if (e->freq != 0) {
+        set_help_displayed(num, e->freq == 2 ? pnum : -1);
+        heard[num] |= e->freq == 2 && pnum >= 0 ? 1 << pnum : 0xFF;
+    }
+    if (event) {
+        net_hint_wait(pnum, num, told);
+        return 1;
+    }
+    if (!told && (pnum >= 0 || e->freq != 0)) {   /* the way to the exit (0x1D) is shown by each PC for itself */
+        net_hint_said(pnum, num);
+    }
+    pc_hint_say(num, pnum);
+    return 1;
+}
+#endif
 
 int NewHelp(int num, int pnum, void *pos) {
     int col;
@@ -413,6 +521,14 @@ int NewHelp(int num, int pnum, void *pos) {
     int mode;
     int unused2;
 
+#ifdef PLATFORM_PC
+    {
+        if (net_no_help()) {   /* online: a hint's box would hold everybody up */
+            pc_hint_voice(num, pnum, 0);
+            return 0;
+        }
+    }
+#endif
     if (num < 0 || num >= num_helps) return 0;
     if (e->msg < 0) return 0;
     if (trig_cam_active != 0) return 0;
@@ -437,7 +553,7 @@ int NewHelp(int num, int pnum, void *pos) {
     }
     if ((num <= 0x1C || (num >= 0x2C && num <= 0x2D) || num == 0x37 || num == 0x50)
         && game_mode != 0x8006 && game_mode != 0x8003 && help_interval > 0) return 0;
-    col = pnum >= 0 ? pnum : 4;
+    col = pnum >= 0 ? BASE_COLOR(pnum) : 4;
     if (pnum < 0) pnum = 0;
     help_lang = 0;
     if (pos != 0) {
@@ -474,6 +590,9 @@ int NewHelp(int num, int pnum, void *pos) {
         }
     }
     help_x = cx;
+#ifdef PLATFORM_PC
+    pc_help_forget();
+#endif
     if (help_border[help_lang] != NULL) {
         MBRemoveBlit(help_border[help_lang]);
         help_border[help_lang] = NULL;
@@ -570,8 +689,13 @@ void write_text(void)
         } else {
             txp = GetStringListText(0, playerClass, lv10 >> 1, (s32 *)&pcolor);
         }
+#ifdef PLATFORM_PC
+        worldText = pc_color_word(alttype, 1);
+        classtext = pc_class_word(playerClass, 1);
+#else
         worldText = GetStringText(2, alttype, (s32 *)scratch);
         classtext = GetStringText(3, playerClass, 0);
+#endif
         lineHeight = StringTextHeight(0x18, 0, 2, 1.0f) + 2;
 
         if (language == 1) {
@@ -619,8 +743,13 @@ void write_text(void)
                                  help_color, desc->msg, help_lv);
         } else if (help_num == 0x32 || help_num == 0x59 ||
                    help_num == 0x5D) {
+#ifdef PLATFORM_PC
+            specialWorldText = pc_color_word(alttype, 1);
+            txp = pc_class_word(playerClass, 1);
+#else
             specialWorldText = GetStringText(2, alttype, 0);
             txp = GetStringText(3, playerClass, 0);
+#endif
             lineHeight = StringTextHeight(desc->msg, 0, 2, 1.0f) + 2;
             lineHeight >>= 1;
             if ((players[help_player].flags & 0x400) != 0 &&
@@ -674,6 +803,17 @@ int msg_width(int pnum, int num) {
 
     max = StringTextWidth(helptab[num].msg, helptab[num].idx, 1.0f);
     if (num == 0x32 || num == 0x59 || num == 0x5D) {
+#ifdef PLATFORM_PC /* the hero this one is about; help_player is still the last one's, and its number is not its color */
+        s32 font = 0;
+
+        GetStringText(helptab[num].msg, 0, &font);
+        w = FontStringWidth(pc_color_word(players[pnum].class_id, 1), font, 1.0f) + FontStringWidth(" ", font, 1.0f) +
+            FontStringWidth(pc_class_word(players[pnum].character, 1), font, 1.0f);
+        if (w > max) {
+            max = w;
+        }
+        return max;
+#endif
         name1 = StringTextWidth(3, players[help_player].character, 1.0f);
         name2 = StringTextWidth(2, help_player, 1.0f);
         w = name2 + name1 + 12;
@@ -703,7 +843,7 @@ int help_displayed(int num, int pidx) {
     Player *p;
     if (pidx < 0) {
         pidx = 0;
-        end = 3;
+        end = MAX_PLAYERS - 1;
     } else {
         end = pidx;
     }
